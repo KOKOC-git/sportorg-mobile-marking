@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#1565c0">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Мобильная отметка">
+  <title>Мобильная отметка Web</title>
+  <link rel="manifest" href="/participant/manifest.webmanifest">
+  <link rel="stylesheet" href="/participant/styles.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+  <script defer src="/participant/app.js"></script>
+</head>
+<body>
+  <header class="pwa-topnav">
+    <a class="pwa-brand" href="/">Мобильная отметка Mobile</a>
+    <nav class="pwa-nav">
+      <a href="/">Мероприятия</a>
+      <a href="/participant">PWA</a>
+      <a href="/login">Организаторам</a>
+    </nav>
+  </header>
+  <main id="app" class="app-shell">
+    <section class="screen active" id="screen-connect">
+      <div class="brand-card">
+        <div class="eyebrow">Мобильная отметка Web</div>
+        <h1>Подключение к соревнованию</h1>
+        <p>Для iPhone через Safari: QR-отметка, GPS-трек, offline-first сохранение и синхронизация с сервером.</p>
+        <button class="primary" data-action="scan-event">Сканировать QR соревнования</button>
+      </div>
+      <div class="card">
+        <h2>Ручное подключение</h2>
+        <label>Адрес сервера<input id="manual-server" value="https://24virtual-tour.ru" autocomplete="off"></label>
+        <label>event_id<input id="manual-event" autocomplete="off"></label>
+        <label>event_token<input id="manual-token" autocomplete="off"></label>
+        <button data-action="manual-connect">Сохранить подключение</button>
+      </div>
+    </section>
+
+    <section class="screen" id="screen-register">
+      <div class="card head-card">
+        <div class="eyebrow">Регистрация</div>
+        <h1 id="reg-event-title">Соревнование</h1>
+        <p>Введите нагрудный номер, если участник уже внесён в базу.</p>
+        <label>Нагрудный номер<input id="bib-input" inputmode="numeric" autocomplete="off"></label>
+        <button class="primary" data-action="find-bib">Найти участника</button>
+        <button data-action="show-self-register">Саморегистрация</button>
+        <button class="ghost danger" data-action="reset-all">Сменить соревнование</button>
+      </div>
+      <div class="card hidden" id="self-register-card">
+        <h2>Саморегистрация</h2>
+        <label>Фамилия<input id="self-last" autocomplete="family-name"></label>
+        <label>Имя<input id="self-first" autocomplete="given-name"></label>
+        <label>Отчество<input id="self-middle"></label>
+        <label>Дата рождения<input id="self-birth" placeholder="2011-02-20"></label>
+        <label>Пол<select id="self-gender"><option value="M">М</option><option value="F">Ж</option></select></label>
+        <label>Группа / команда<input id="self-group"></label>
+        <button class="primary" data-action="self-register">Зарегистрироваться</button>
+      </div>
+    </section>
+
+    <section class="screen" id="screen-home">
+      <div class="card head-card">
+        <div class="eyebrow">Профиль участника</div>
+        <h1 id="home-event-title">Соревнование</h1>
+        <div class="participant-line"><span id="home-bib">№ —</span><strong id="home-name">—</strong></div>
+        <p id="home-course" class="muted">Дистанция: —</p>
+        <p id="home-start" class="muted">Режим старта: —</p>
+        <button class="primary" data-action="start-course">Стартовать / перейти к отметке</button>
+      </div>
+      <div class="grid2">
+        <div class="card"><h2>Синхронизация</h2><p id="home-sync-info">—</p><button data-action="sync-all">Синхронизировать</button></div>
+        <div class="card"><h2>Журнал</h2><p>Локальные отметки и GPS-точки сохраняются в Safari.</p><button data-action="show-journal">Открыть журнал</button></div>
+      </div>
+      <button class="ghost danger" data-action="reset-all">Сменить соревнование</button>
+    </section>
+
+    <section class="screen" id="screen-mark">
+      <div class="card head-card mark-card">
+        <div class="eyebrow">На дистанции</div>
+        <h1 id="mark-time">00:00:00</h1>
+        <p id="mark-person" class="muted">—</p>
+        <p id="last-mark" class="last-mark">Последняя отметка: —</p>
+        <button class="primary big" data-action="scan-cp">Сканировать QR КП</button>
+        <button data-action="sync-all">Синхронизировать</button>
+        <button data-action="show-journal">Журнал отметок</button>
+      </div>
+      <div class="card">
+        <h2>GPS-трек</h2>
+        <p id="gps-status">GPS не запущен</p>
+        <button data-action="restart-gps">Перезапустить GPS</button>
+        <p class="muted small">В web-версии GPS пишется надёжнее, пока Safari открыт и экран не заблокирован.</p>
+      </div>
+    </section>
+
+    <section class="screen" id="screen-finish">
+      <div class="card head-card">
+        <div class="eyebrow">Финиш</div>
+        <h1>Дистанция завершена</h1>
+        <p id="finish-time">—</p>
+        <p id="finish-sync-info">—</p>
+        <button class="primary" data-action="sync-all">Синхронизировать</button>
+        <button data-action="show-journal">Журнал отметок</button>
+      </div>
+    </section>
+
+    <section class="screen" id="screen-journal">
+      <div class="card head-card">
+        <div class="eyebrow">Журнал</div>
+        <h1>Отметки и GPS</h1>
+        <p id="journal-summary" class="muted">—</p>
+        <button data-action="sync-all">Синхронизировать</button>
+        <button data-action="route-back">Назад</button>
+      </div>
+      <div class="card"><h2>Отметки КП</h2><div id="marks-list" class="list"></div></div>
+      <div class="card"><h2>GPS-точки</h2><div id="tracks-list" class="list compact"></div></div>
+    </section>
+  </main>
+
+  <div id="scanner" class="scanner hidden">
+    <div class="scanner-panel">
+      <video id="scanner-video" playsinline muted></video>
+      <canvas id="scanner-canvas"></canvas>
+      <div class="scanner-overlay">
+        <div id="scanner-title">Сканирование QR</div>
+        <button data-action="close-scanner">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+</body>
+</html>

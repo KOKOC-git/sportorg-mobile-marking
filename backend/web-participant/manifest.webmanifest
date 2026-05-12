@@ -1,0 +1,11 @@
+{
+  "name": "Мобильная отметка Web",
+  "short_name": "Мобильная отметка",
+  "start_url": "/participant",
+  "scope": "/participant/",
+  "display": "standalone",
+  "background_color": "#f3f6fb",
+  "theme_color": "#1565c0",
+  "description": "Web/PWA приложение участника Мобильная отметка для iPhone Safari",
+  "icons": []
+}

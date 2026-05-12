@@ -1,0 +1,10 @@
+# Example only. The easiest way is Cloudflare Zero Trust dashboard:
+# Tunnel -> Public Hostname -> marks.example.ru -> http://localhost:8080
+# Replace tunnel id and credentials file if you use local-managed mode.
+tunnel: YOUR_TUNNEL_ID
+credentials-file: /root/.cloudflared/YOUR_TUNNEL_ID.json
+
+ingress:
+  - hostname: marks.example.ru
+    service: http://localhost:8080
+  - service: http_status:404

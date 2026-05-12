@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDisplayName</key><string>Мобильная отметка</string>
+<key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>UILaunchScreen</key><dict/>
+<key>UIBackgroundModes</key><array><string>location</string></array>
+<key>NSCameraUsageDescription</key><string>Камера используется для сканирования QR-кодов подключения.</string>
+<key>NSLocationWhenInUseUsageDescription</key><string>Геолокация нужна для записи трека прохождения дистанции.</string>
+<key>NSLocationAlwaysAndWhenInUseUsageDescription</key><string>Геолокация в фоне нужна для записи трека при заблокированном экране.</string>
+<key>NSLocationAlwaysUsageDescription</key><string>Геолокация в фоне нужна для записи трека прохождения дистанции.</string>
+</dict></plist>
