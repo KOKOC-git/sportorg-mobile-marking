@@ -1,0 +1,22 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'ru.mobilemarking.judge'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'ru.mobilemarking.judge'
+        minSdk 26
+        targetSdk 35
+        versionCode 4
+        versionName "1.2.1-permission-crash-fix"
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'com.google.zxing:core:3.5.3'
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+}

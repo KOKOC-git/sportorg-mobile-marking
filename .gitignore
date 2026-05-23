@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.db
+*.sqlite
+*.sqlite3
+.env
+venv/
+backend/venv/
+backend/mobile_marking.db
+backend/*.db
+
+# Secrets / uploads
+backend/downloads/*.apk
+backend/downloads/*.aab
+backend/downloads/*.ipa
+backend/downloads/*.keystore
+*.jks
+*.keystore
+*.p12
+*.mobileprovision
+
+# Android
+.gradle/
+build/
+*/build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Android Studio
+.idea/
+*.iml
+
+# Old iOS project with NFC
+ios/
+
+# Xcode / iOS
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# macOS
+.DS_Store
+
+# Logs
+*.log
+logs/
