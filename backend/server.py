@@ -517,6 +517,16 @@ def init_db() -> None:
                 FOREIGN KEY(organizer_id) REFERENCES organizers(organizer_id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS organizer_mobile_tokens (
+                token TEXT PRIMARY KEY,
+                organizer_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                device_name TEXT DEFAULT '',
+                user_agent TEXT DEFAULT '',
+                FOREIGN KEY(organizer_id) REFERENCES organizers(organizer_id) ON DELETE CASCADE
+            );
+
 
             CREATE TABLE IF NOT EXISTS team_representatives (
                 representative_id TEXT PRIMARY KEY,
@@ -1208,6 +1218,108 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(401, "LOGIN_REQUIRED", "Нужно войти как подтверждённый организатор")
         return org
 
+    def current_mobile_organizer(self, db: sqlite3.Connection, token: str) -> Optional[Dict[str, Any]]:
+        token = str(token or "").strip()
+        if not token:
+            return None
+        row = db.execute(
+            """
+            SELECT o.* FROM organizer_mobile_tokens t
+            JOIN organizers o ON o.organizer_id=t.organizer_id
+            WHERE t.token=? AND t.expires_at>? AND o.is_confirmed=1
+            """,
+            (token, utc_now()),
+        ).fetchone()
+        return row_to_dict(row) if row else None
+
+    def require_mobile_organizer(self, db: sqlite3.Connection, token: str) -> Dict[str, Any]:
+        org = self.current_mobile_organizer(db, token)
+        if not org:
+            raise HttpError(401, "MOBILE_LOGIN_REQUIRED", "Нужно войти как организатор в приложении")
+        return org
+
+    def organizer_mobile_login(self, db: sqlite3.Connection, data: Dict[str, Any]) -> Dict[str, Any]:
+        email = str(data.get("email") or "").lower().strip()
+        password = str(data.get("password") or "")
+        row = db.execute("SELECT * FROM organizers WHERE email=?", (email,)).fetchone()
+        if not row or not verify_password(password, row["password_hash"]):
+            raise HttpError(401, "BAD_LOGIN", "Неверный email или пароль")
+        if not row["is_confirmed"]:
+            raise HttpError(403, "ORGANIZER_NOT_CONFIRMED", "Организатор ещё не подтверждён")
+        token = secrets.token_urlsafe(32)
+        db.execute(
+            "INSERT INTO organizer_mobile_tokens(token,organizer_id,created_at,expires_at,device_name,user_agent) VALUES(?,?,?,?,?,?)",
+            (
+                token,
+                row["organizer_id"],
+                utc_now(),
+                session_expiry(),
+                str(data.get("device_name") or ""),
+                self.headers.get("User-Agent", ""),
+            ),
+        )
+        org = row_to_dict(row)
+        org.pop("password_hash", None)
+        return {"ok": True, "organizer_token": token, "organizer": org, "events": self.organizer_mobile_events(db, org)}
+
+    def organizer_mobile_events(self, db: sqlite3.Connection, org: Dict[str, Any]) -> List[Dict[str, Any]]:
+        if org.get("is_admin"):
+            rows = db.execute("SELECT * FROM events ORDER BY created_at DESC LIMIT 200").fetchall()
+        else:
+            rows = db.execute("SELECT * FROM events WHERE organizer_id=? OR COALESCE(organizer_id,'')='' ORDER BY created_at DESC LIMIT 200", (org["organizer_id"],)).fetchall()
+        items = []
+        for r in rows:
+            e = row_to_dict(r)
+            items.append({
+                "event_id": e.get("event_id"),
+                "event_name": e.get("event_name"),
+                "start_date": e.get("start_date"),
+                "location": e.get("location"),
+                "event_token": e.get("event_token"),
+                "server_url": mobile_server_url(""),
+                "connect_url": f"{mobile_server_url('')}/organizer-app/connect?event_id={urllib.parse.quote(str(e.get('event_id') or ''))}&token={urllib.parse.quote(str(e.get('event_token') or ''))}",
+            })
+        return items
+
+    def organizer_mobile_timing_links(self, db: sqlite3.Connection, event: Dict[str, Any]) -> List[Dict[str, Any]]:
+        event_id = event["event_id"]
+        rows = rows_to_dicts(db.execute("SELECT * FROM event_stages WHERE event_id=? AND is_active=1 ORDER BY sequence,stage_code", (event_id,)).fetchall())
+        base = mobile_server_url("")
+        links = [{
+            "title": "Все этапы / общий веб-тайминг",
+            "stage_id": "",
+            "stage_code": "ALL",
+            "stage_name": "Все этапы",
+            "url": f"{base}/timing-lite/{urllib.parse.quote(event_id)}?token={urllib.parse.quote(str(event.get('event_token') or ''))}",
+        }]
+        for st in rows:
+            links.append({
+                "title": f"{st.get('stage_code') or ''} — {st.get('stage_name') or ''}".strip(" —"),
+                "stage_id": st.get("stage_id"),
+                "stage_code": st.get("stage_code"),
+                "stage_name": st.get("stage_name"),
+                "url": f"{base}/timing-lite/{urllib.parse.quote(event_id)}?token={urllib.parse.quote(str(st.get('judge_token') or ''))}",
+            })
+        return links
+
+    def organizer_app_connect_page(self, db: sqlite3.Connection, query: Dict[str, List[str]]) -> None:
+        event_id = query.get("event_id", [""])[0]
+        token = query.get("token", [""])[0]
+        event = get_event(db, event_id)
+        if not event or token != event.get("event_token"):
+            raise HttpError(403, "BAD_CONNECT_LINK", "Неверная ссылка подключения")
+        payload = {
+            "type": "organizer_event_connect",
+            "event_id": event_id,
+            "event_name": event.get("event_name"),
+            "event_token": event.get("event_token"),
+            "server_url": mobile_server_url(""),
+            "timing_url": f"{mobile_server_url('')}/timing-lite/{urllib.parse.quote(event_id)}?token={urllib.parse.quote(str(event.get('event_token') or ''))}",
+        }
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        html = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Подключение организатора</title>{self.public_css()}</head><body><main class='page'><section class='hero compact'><div><div class='eyebrow'>Приложение организатора</div><h1>{esc(event.get('event_name') or event_id)}</h1><p class='muted'>Откройте эту ссылку или отсканируйте QR в приложении организатора/постановщика. Приложение подключит событие и сможет открыть веб-тайминг.</p></div></section><section class='panel'><h2>Данные подключения</h2><p><b>Событие:</b> {esc(event_id)}</p><textarea readonly style='width:100%;min-height:160px'>{esc(payload_json)}</textarea></section></main></body></html>"""
+        self.send_text(html, 200, "text/html; charset=utf-8")
+
     def event_belongs_to_organizer(self, event: Dict[str, Any], org: Dict[str, Any]) -> bool:
         return bool(org.get("is_admin")) or not event.get("organizer_id") or event.get("organizer_id") == org.get("organizer_id")
 
@@ -1390,7 +1502,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def team_register_page(self, db: sqlite3.Connection, query: Dict[str, List[str]]) -> None:
         msg = query.get("msg", [""])[0]
-        html_doc = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Регистрация представителя</title>{self.site_css()}</head><body><main class='site'><header class='topbar'><a class='brand' href='/'>Мобильная отметка</a><nav class='nav'><a class='button' href='/'>Все мероприятия</a><a class='button' href='/team/login'>Вход представителя</a></nav></header><section class='auth-card'><h1>Регистрация представителя команды</h1>{f"<p class='notice'>{esc(msg)}</p>" if msg else ""}<form method='post' action='/team/register' class='stack'><label>ФИО представителя<input name='full_name' required></label><label>Команда / коллектив<input name='team_name' required></label><label>Телефон<input name='phone'></label><label>Email<input name='email' type='email' required></label><label>Пароль<input name='password' type='password' required></label><button class='primary'>Зарегистрироваться</button></form><p class='muted'>После отправки на email придёт ссылка подтверждения. Если SMTP на сервере не настроен, ссылка будет показана на экране входа.</p><p><a class='button primary' href='/auth/yandex/start?role=team'>Или войти через Яндекс ID без письма</a></p></section></main></body></html>"""
+        html_doc = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Регистрация представителя</title>{self.site_css()}</head><body><main class='site'><header class='topbar'><a class='brand' href='/'>Мобильная отметка</a><nav class='nav'><a class='button' href='/'>Все мероприятия</a><a class='button' href='/team/login'>Вход представителя</a></nav></header><section class='auth-card'><h1>Регистрация представителя команды</h1>{f"<p class='notice'>{esc(msg)}</p>" if msg else ""}<form method='post' action='/team/register' class='stack'><label>ФИО представителя<input name='full_name' required></label><label>Команда / коллектив<input name='team_name' required></label><label>Телефон<input name='phone'></label><label>Email<input name='email' type='email' required></label><label>Пароль<input name='password' type='password' required></label><button class='primary'>Зарегистрироваться</button></form><p><a class='button primary' href='/auth/yandex/start?role=team'>Или войти через Яндекс ID без письма</a></p></section></main></body></html>"""
         self.send_text(html_doc, 200, "text/html; charset=utf-8")
 
     def team_verify_page(self, db: sqlite3.Connection, query: Dict[str, List[str]]) -> None:
@@ -1908,11 +2020,35 @@ class Handler(BaseHTTPRequestHandler):
                     if len(parts) == 2:
                         self.event_card_page(db, parts[1])
                         return
+                if path.startswith("/timing-lite/"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) == 2:
+                        self.web_timing_page(db, parts[1], query)
+                        return
                 if path.startswith("/timing/"):
                     parts = path.strip("/").split("/")
                     if len(parts) == 2:
                         self.web_timing_page(db, parts[1], query)
                         return
+                if path == "/organizer-app/connect":
+                    self.organizer_app_connect_page(db, query)
+                    return
+                if path == "/api/organizer/mobile/events":
+                    token = query.get("token", [""])[0]
+                    org = self.require_mobile_organizer(db, token)
+                    self.send_json({"ok": True, "events": self.organizer_mobile_events(db, org)})
+                    return
+                if path == "/api/organizer/mobile/timing-links":
+                    token = query.get("token", [""])[0]
+                    event_id = query.get("event_id", [""])[0]
+                    org = self.require_mobile_organizer(db, token)
+                    event = get_event(db, event_id)
+                    if not event:
+                        raise HttpError(404, "EVENT_NOT_FOUND", "Событие не найдено")
+                    if not self.event_belongs_to_organizer(event, org):
+                        raise HttpError(403, "FORBIDDEN", "Нет доступа к событию")
+                    self.send_json({"ok": True, "event": event, "links": self.organizer_mobile_timing_links(db, event)})
+                    return
                 if path == "/logout":
                     sid = self.cookie_value("mm_session")
                     if sid:
@@ -2065,6 +2201,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         try:
             path, query = self.parsed()
+            if path == "/api/organizer/mobile/login":
+                data = self.read_json()
+                with connect() as db:
+                    self.send_json(self.organizer_mobile_login(db, data))
+                return
+
             if path == "/login":
                 form = self.read_form()
                 with connect() as db:
@@ -2151,6 +2293,14 @@ class Handler(BaseHTTPRequestHandler):
 
             data = self.read_json()
             with connect() as db:
+                if path == "/api/organizer/mobile/events/create":
+                    token = str(data.get("organizer_token") or self.token(query, data) or "")
+                    org = self.require_mobile_organizer(db, token)
+                    data["organizer_id"] = org["organizer_id"]
+                    event = self.create_or_update_event(db, data)
+                    self.send_json({"ok": True, "event": event, "event_qr": self.event_qr_payload(event), "events": self.organizer_mobile_events(db, org)})
+                    return
+
                 if path == "/api/events":
                     event = self.create_or_update_event(db, data)
                     self.send_json({"ok": True, "event": event, "event_qr": self.event_qr_payload(event)})
@@ -2247,7 +2397,7 @@ class Handler(BaseHTTPRequestHandler):
                 event_id,
                 event_name,
                 token,
-                str(data.get("server_url") or ""),
+                str(data.get("server_url") or public_base_url()),
                 str(data.get("start_mode") or "SELF_START"),
                 str(data.get("finish_cp_id") or "FINISH"),
                 to_int(data.get("max_course_time_sec"), 7200),
@@ -4074,9 +4224,158 @@ h2{font-size:20px!important}
         event, allowed_stage = self.require_timing_access(db, event_id, token)
         bundle = self.timing_bundle(db, event_id, allowed_stage.get("stage_id") if allowed_stage else None)
         data_json = json.dumps(bundle, ensure_ascii=False)
-        event_id_q = urllib.parse.quote(event_id)
         token_q = urllib.parse.quote(token)
-        html_doc = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Веб-тайминг — {esc(event['event_name'])}</title>{self.public_css()}<style>.timing-grid{{display:grid;grid-template-columns:1fr 1fr;gap:16px}}.big-time{{font-size:42px;font-weight:900;font-variant-numeric:tabular-nums}}.keypad{{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}}.keypad button{{font-size:20px}}.result-list{{max-height:380px;overflow:auto}}@media(max-width:800px){{.timing-grid{{grid-template-columns:1fr}}}}</style></head><body>{self.global_nav(event, 'stages')}<main class='page'><section class='hero compact'><div><p><a href='/event/{event_id_q}'>← карточка события</a> · <a href='/public/{event_id_q}/stages'>результаты этапов</a></p><div class='eyebrow'>Судейский веб-тайминг</div><h1>{esc(event['event_name'])}</h1><p class='muted'>Фиксация времени на туристских этапах, беговых отсечках и километрах. Данные хранятся локально в браузере и выгружаются на сервер.</p></div><div class='hero-actions'><button class='button primary' id='syncBtn'>Синхронизировать</button><div class='refresh-box'>Очередь: <span id='queueCount'>0</span></div></div></section><section class='timing-grid'><div class='panel'><h2>Этап</h2><label>Судья<input id='judgeName' placeholder='ФИО судьи'></label><label>Этап / отсечка<select id='stageSelect'></select></label><label>Номер участника<input id='bibInput' type='number' inputmode='numeric' placeholder='101'></label><div class='keypad'><button data-k='1'>1</button><button data-k='2'>2</button><button data-k='3'>3</button><button data-k='4'>4</button><button data-k='5'>5</button><button data-k='6'>6</button><button data-k='7'>7</button><button data-k='8'>8</button><button data-k='9'>9</button><button data-k='clear'>C</button><button data-k='0'>0</button><button data-k='back'>⌫</button></div></div><div class='panel'><h2>Фиксация</h2><div class='big-time' id='clock'>00:00:00</div><p class='muted' id='participantInfo'>Введите номер участника</p><div class='toolbar'><button class='button primary' id='participantStartBtn'>Старт участника</button><button class='button' id='startBtn'>Старт этапа</button><button class='button primary' id='finishBtn'>Финиш этапа</button><button class='button' id='splitBtn'>Зафиксировать отсечку</button></div><label>Штраф, сек<input id='penaltyInput' type='number' value='0'></label><label>Статус<select id='statusSelect'><option value='OK'>OK</option><option value='CHECK_REQUIRED'>Проверить</option><option value='DNF'>DNF</option><option value='DSQ'>DSQ</option></select></label><p class='muted'>«Старт участника» фиксирует фактический старт на сервере. Для туризма: «Старт этапа» → «Финиш этапа» + штраф. Для бега: можно использовать «Зафиксировать отсечку».</p></div></section><section class='panel'><div class='panel-head'><h2>Последние записи</h2><button class='button' id='clearLocalBtn'>Очистить локальную очередь</button></div><div class='result-list'><table><thead><tr><th>№</th><th>Этап</th><th>Время</th><th>Этап</th><th>Штраф</th><th>Статус</th></tr></thead><tbody id='localRows'></tbody></table></div></section></main><script>const DATA={data_json}; const EVENT_ID='{event_id_q}'; const TOKEN='{token_q}'; const queueKey='mobilemarking_stage_queue_'+DATA.event.event_id; let queue=JSON.parse(localStorage.getItem(queueKey)||'[]'); let starts=JSON.parse(localStorage.getItem(queueKey+'_starts')||'{{}}'); let offset=0; function iso(d){{return new Date(d).toISOString();}} async function syncTime(){{try{{const r=await fetch('/api/time');const j=await r.json();offset=j.server_time_epoch_ms-Date.now();}}catch(e){{offset=0;}}}} function trustedNow(){{return new Date(Date.now()+offset);}} function fmt(ms){{if(ms==null)return '—';let s=Math.max(0,Math.floor(ms/1000));return String(Math.floor(s/3600)).padStart(2,'0')+':'+String(Math.floor((s%3600)/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');}} function saveQueue(){{localStorage.setItem(queueKey,JSON.stringify(queue));localStorage.setItem(queueKey+'_starts',JSON.stringify(starts));renderQueue();}} function renderStages(){{const sel=document.getElementById('stageSelect');sel.innerHTML='';DATA.stages.forEach(s=>{{const o=document.createElement('option');o.value=s.stage_id;o.textContent=(s.stage_code||'')+' — '+(s.stage_name||'');sel.appendChild(o);}});}} function participantByBib(){{const bib=Number(document.getElementById('bibInput').value||0);return DATA.participants.find(p=>Number(p.bib_number)===bib);}} function updateParticipantInfo(){{const p=participantByBib();document.getElementById('participantInfo').textContent=p?[p.bib_number,p.last_name,p.first_name,p.middle_name||'',p.course_id||'',p.actual_start_time?('старт: '+p.actual_start_time):'старт не задан'].join(' '):'Участник не найден / будет записан по номеру';}} function selectedStage(){{return DATA.stages.find(s=>s.stage_id===document.getElementById('stageSelect').value)||DATA.stages[0];}} function addResult(kind){{const bib=Number(document.getElementById('bibInput').value||0); if(!bib){{alert('Введите номер участника');return;}} const p=participantByBib()||{{}}; const st=selectedStage(); if(!st){{alert('Сначала создайте этапы в админке');return;}} const now=trustedNow(); const nowIso=iso(now); const key=st.stage_id+'_'+bib; let start=starts[key]||''; if(kind==='start'){{starts[key]=nowIso; saveQueue(); alert('Старт этапа сохранён локально');return;}} if(kind==='participant_start'){{const result={{result_id:'local_'+crypto.randomUUID(),event_id:DATA.event.event_id,stage_id:st.stage_id,stage_code:st.stage_code,participant_id:p.participant_id||'',bib_number:bib,timestamp_device:nowIso,start_time:nowIso,finish_time:nowIso,elapsed_ms:null,penalty_sec:0,status:'STARTED',judge_name:document.getElementById('judgeName').value||'',source:'WEB_PARTICIPANT_START',kind:'participant_start'}}; queue.push(result); if(p.participant_id){{p.actual_start_time=nowIso;p.status='STARTED';}} saveQueue(); updateParticipantInfo(); syncQueue(false); return;}} let elapsed=null; if(start){{elapsed=now-new Date(start);}} const result={{result_id:'local_'+crypto.randomUUID(),event_id:DATA.event.event_id,stage_id:st.stage_id,stage_code:st.stage_code,participant_id:p.participant_id||'',bib_number:bib,timestamp_device:nowIso,start_time:start,finish_time:nowIso,elapsed_ms:kind==='split'?null:elapsed,penalty_sec:Number(document.getElementById('penaltyInput').value||0),status:document.getElementById('statusSelect').value,judge_name:document.getElementById('judgeName').value||'',source:kind==='split'?'WEB_SPLIT':'WEB_TIMING'}}; queue.push(result); if(kind!=='split') delete starts[key]; saveQueue(); syncQueue(false);}} function renderQueue(){{document.getElementById('queueCount').textContent=queue.length; const rows=queue.slice(-50).reverse().map(r=>`<tr><td>${{r.bib_number}}</td><td>${{r.stage_code||''}}</td><td>${{r.finish_time||r.timestamp_device}}</td><td>${{fmt(r.elapsed_ms)}}</td><td>${{r.penalty_sec||0}}</td><td>${{r.status}}</td></tr>`).join('');document.getElementById('localRows').innerHTML=rows||'<tr><td colspan=6>Локальных записей нет</td></tr>';}} async function syncQueue(showMsg=true){{if(!queue.length){{if(showMsg) alert('Очередь пуста');return;}} try{{const r=await fetch(`/api/events/${{DATA.event.event_id}}/stage-results/bulk?token=${{encodeURIComponent(TOKEN)}}`,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{event_token:TOKEN,results:queue}})}}); const j=await r.json(); if(j.ok){{queue=[];saveQueue();if(showMsg) alert('Синхронизировано');}} else throw new Error(j.message||'Ошибка');}}catch(e){{if(showMsg) alert('Не удалось отправить. Записи сохранены локально. '+e.message);}}}} renderStages();renderQueue();syncTime();setInterval(()=>document.getElementById('clock').textContent=trustedNow().toLocaleTimeString('ru-RU'),500);document.getElementById('bibInput').addEventListener('input',updateParticipantInfo);document.querySelectorAll('.keypad button').forEach(b=>b.addEventListener('click',()=>{{const inp=document.getElementById('bibInput');const k=b.dataset.k;if(k==='clear')inp.value='';else if(k==='back')inp.value=inp.value.slice(0,-1);else inp.value+=k;updateParticipantInfo();}}));document.getElementById('participantStartBtn').onclick=()=>addResult('participant_start');document.getElementById('startBtn').onclick=()=>addResult('start');document.getElementById('finishBtn').onclick=()=>addResult('finish');document.getElementById('splitBtn').onclick=()=>addResult('split');document.getElementById('syncBtn').onclick=()=>syncQueue(true);document.getElementById('clearLocalBtn').onclick=()=>{{if(confirm('Очистить локальную очередь?')){{queue=[];saveQueue();}}}};window.addEventListener('online',()=>syncQueue(false));</script></body></html>"""
+        html_doc = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><meta http-equiv='Cache-Control' content='no-store'><meta http-equiv='Pragma' content='no-cache'>
+<title>Тайминг — {esc(event['event_name'])}</title>
+
+<style>
+*{{box-sizing:border-box}}html,body{{margin:0;padding:0;width:100%;min-height:100%;overflow-x:hidden}}body{{background:#f6f8fb;font-family:Arial,Helvetica,sans-serif;color:#111827}}a{{display:none!important}}header,.global-nav,.public-breadcrumbs,.nav,.hero,.hero-actions{{display:none!important}}
+.timing-app{{max-width:760px;margin:0 auto;padding:14px 12px 96px}}
+.timing-head{{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin:4px 0 12px}}
+.timing-head h1{{font-size:22px;line-height:1.15;margin:0;color:#111827}}
+.timing-head .clock{{font-size:22px;font-weight:900;color:#1d4ed8;font-variant-numeric:tabular-nums;white-space:nowrap}}
+.stage-line{{color:#64748b;font-size:14px;margin-top:4px}}
+.timing-card{{background:#fff;border:1px solid #dbe4ee;border-radius:18px;padding:16px;box-shadow:0 10px 28px rgba(15,23,42,.08);margin:10px 0}}
+.bib-input{{font-size:38px;font-weight:900;text-align:center;width:100%;box-sizing:border-box;border:2px solid #bfdbfe;border-radius:16px;padding:14px;background:#f8fbff;color:#111827}}
+.big-fix{{width:100%;border:0;border-radius:18px;background:#2563eb;color:#fff;font-size:24px;font-weight:900;padding:18px;margin-top:12px;box-shadow:0 12px 24px rgba(37,99,235,.28)}}
+.secondary-row{{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}}
+.secondary-row button,.sync-btn{{border:1px solid #cbd5e1;background:#fff;color:#1d4ed8;border-radius:14px;padding:12px;font-weight:900}}
+.participant-info{{min-height:42px;color:#475569;font-weight:700;margin-top:10px}}
+.stage-select{{width:100%;border:1px solid #cbd5e1;border-radius:14px;padding:12px;background:#fff;font-size:16px;font-weight:800}}
+.keypad{{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px}}
+.keypad button{{font-size:22px;font-weight:900;padding:14px;border:1px solid #dbe4ee;border-radius:14px;background:#fff;color:#111827}}
+.recent-drawer{{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid #cbd5e1;box-shadow:0 -8px 28px rgba(15,23,42,.13);border-radius:20px 20px 0 0;max-height:48vh;overflow:auto;z-index:50}}
+.recent-head{{position:sticky;top:0;background:#fff;display:flex;justify-content:space-between;align-items:center;padding:12px 14px;border-bottom:1px solid #e5e7eb}}
+.recent-head b{{font-size:17px}}
+.badge{{background:#e0ecff;color:#1d4ed8;border-radius:999px;padding:5px 9px;font-weight:900}}
+.recent-list{{padding:8px 12px 14px;display:grid;gap:8px}}
+.recent-item{{display:grid;grid-template-columns:54px 1fr auto;gap:8px;align-items:center;border:1px solid #e5e7eb;background:#f8fafc;border-radius:14px;padding:10px}}
+.recent-item .bib{{font-size:20px;font-weight:900;color:#1d4ed8;text-align:center}}
+.recent-item b{{display:block;color:#111827}}
+.recent-item span{{display:block;color:#64748b;font-size:13px}}
+.status{{font-weight:900;color:#15803d}}
+.muted-small{{font-size:13px;color:#64748b}}
+@media(max-width:560px){{.timing-app{{padding-left:10px;padding-right:10px}}.timing-head h1{{font-size:19px}}.timing-head .clock{{font-size:19px}}.bib-input{{font-size:34px}}}}
+</style></head><body>
+<main class='timing-app'>
+  <section class='timing-head'>
+    <div><h1>{esc(event['event_name'])}</h1><div class='stage-line' id='stageTitle'>Тайминг этапа</div></div>
+    <div class='clock' id='clock'>--:--:--</div>
+  </section>
+
+  <section class='timing-card'>
+    <select id='stageSelect' class='stage-select'></select>
+    <input id='bibInput' class='bib-input' type='number' inputmode='numeric' placeholder='№ участника' autofocus>
+    <div class='participant-info' id='participantInfo'>Введите номер участника</div>
+    <button id='fixBtn' class='big-fix'>Зафиксировать прохождение</button>
+    <div class='secondary-row'>
+      <button id='syncBtn'>Выгрузить</button>
+      <button id='clearBtn'>Очистить</button>
+    </div>
+    <div class='muted-small'>Очередь хранится локально на телефоне до успешной выгрузки на сервер.</div>
+    <div class='keypad'>
+      <button data-k='1'>1</button><button data-k='2'>2</button><button data-k='3'>3</button>
+      <button data-k='4'>4</button><button data-k='5'>5</button><button data-k='6'>6</button>
+      <button data-k='7'>7</button><button data-k='8'>8</button><button data-k='9'>9</button>
+      <button data-k='clear'>C</button><button data-k='0'>0</button><button data-k='back'>⌫</button>
+    </div>
+  </section>
+</main>
+
+<section class='recent-drawer'>
+  <div class='recent-head'><b>Последние записи</b><span class='badge'>Очередь: <span id='queueCount'>0</span></span></div>
+  <div id='recentList' class='recent-list'></div>
+</section>
+
+<script>
+const DATA={data_json};
+const TOKEN='{token_q}';
+const queueKey='mobilemarking_stage_queue_'+DATA.event.event_id;
+let queue=JSON.parse(localStorage.getItem(queueKey)||'[]');
+let offset=0;
+
+function iso(d){{return new Date(d).toISOString();}}
+async function syncTime(){{try{{const r=await fetch('/api/time',{{cache:'no-store'}});const j=await r.json();offset=j.server_time_epoch_ms-Date.now();}}catch(e){{offset=0;}}}}
+function trustedNow(){{return new Date(Date.now()+offset);}}
+function selectedStage(){{return DATA.stages.find(s=>s.stage_id===document.getElementById('stageSelect').value)||DATA.stages[0];}}
+function participantByBib(){{const bib=Number(document.getElementById('bibInput').value||0);return DATA.participants.find(p=>Number(p.bib_number)===bib);}}
+function participantName(p){{return [p.last_name||'',p.first_name||'',p.middle_name||''].join(' ').trim();}}
+function saveQueue(){{localStorage.setItem(queueKey,JSON.stringify(queue));renderRecent();}}
+function renderStages(){{
+  const sel=document.getElementById('stageSelect');
+  sel.innerHTML='';
+  DATA.stages.forEach(s=>{{const o=document.createElement('option');o.value=s.stage_id;o.textContent=((s.stage_code||'')+' — '+(s.stage_name||'')).replace(/^ — /,'');sel.appendChild(o);}});
+  if(DATA.stages.length===1) sel.style.display='none';
+  updateStageTitle();
+}}
+function updateStageTitle(){{
+  const st=selectedStage();
+  document.getElementById('stageTitle').textContent=st?((st.stage_code||'')+' — '+(st.stage_name||'')).replace(/^ — /,''):'Этап не выбран';
+}}
+function updateParticipantInfo(){{
+  const p=participantByBib();
+  document.getElementById('participantInfo').textContent=p?('№ '+p.bib_number+' · '+participantName(p)+' · '+(p.group_name||'')+' · '+(p.organization||'')):'Участник не найден / будет записан по номеру';
+}}
+function addPass(){{
+  const bib=Number(document.getElementById('bibInput').value||0);
+  if(!bib){{alert('Введите номер участника');return;}}
+  const st=selectedStage();
+  if(!st){{alert('Нет доступного этапа. Создайте этап в панели организатора.');return;}}
+  const p=participantByBib()||{{}};
+  const nowIso=iso(trustedNow());
+  queue.push({{
+    result_id:'local_'+crypto.randomUUID(),
+    event_id:DATA.event.event_id,
+    stage_id:st.stage_id,
+    stage_code:st.stage_code,
+    participant_id:p.participant_id||'',
+    bib_number:bib,
+    timestamp_device:nowIso,
+    start_time:'',
+    finish_time:nowIso,
+    elapsed_ms:null,
+    penalty_sec:0,
+    status:'OK',
+    judge_name:'',
+    source:'WEB_TIMING_PASS'
+  }});
+  document.getElementById('bibInput').value='';
+  updateParticipantInfo();
+  saveQueue();
+  syncQueue(false);
+}}
+function renderRecent(){{
+  document.getElementById('queueCount').textContent=queue.length;
+  const rows=queue.slice(-30).reverse().map(r=>{{
+    const p=DATA.participants.find(x=>Number(x.bib_number)===Number(r.bib_number))||{{}};
+    const name=participantName(p)||'Участник';
+    const st=DATA.stages.find(x=>x.stage_id===r.stage_id)||{{}};
+    const time=(r.finish_time||r.timestamp_device||'').replace('T',' ').replace('Z','');
+    return `<div class='recent-item'><div class='bib'>${{r.bib_number}}</div><div><b>${{name}}</b><span>${{(st.stage_code||'')+' '+(st.stage_name||'')}} · ${{time}}</span></div><div class='status'>${{r.status||'OK'}}</div></div>`;
+  }}).join('');
+  document.getElementById('recentList').innerHTML=rows||"<div class='muted-small'>Записей пока нет</div>";
+}}
+async function syncQueue(showMsg=true){{
+  if(!queue.length){{if(showMsg) alert('Очередь пуста');return;}}
+  try{{
+    const r=await fetch(`/api/events/${{DATA.event.event_id}}/stage-results/bulk?token=${{encodeURIComponent(TOKEN)}}`,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{event_token:TOKEN,results:queue}})}});
+    const j=await r.json();
+    if(j.ok){{queue=[];saveQueue();if(showMsg) alert('Выгружено');}}
+    else throw new Error(j.message||'Ошибка');
+  }}catch(e){{if(showMsg) alert('Нет связи. Записи сохранены локально. '+e.message);}}
+}}
+renderStages();
+renderRecent();
+syncTime();
+setInterval(()=>document.getElementById('clock').textContent=trustedNow().toLocaleTimeString('ru-RU'),500);
+document.getElementById('stageSelect').addEventListener('change',updateStageTitle);
+document.getElementById('bibInput').addEventListener('input',updateParticipantInfo);
+document.getElementById('fixBtn').onclick=addPass;
+document.getElementById('syncBtn').onclick=()=>syncQueue(true);
+document.getElementById('clearBtn').onclick=()=>{{if(confirm('Очистить локальные записи?')){{queue=[];saveQueue();}}}};
+document.querySelectorAll('.keypad button').forEach(b=>b.addEventListener('click',()=>{{const inp=document.getElementById('bibInput');const k=b.dataset.k;if(k==='clear')inp.value='';else if(k==='back')inp.value=inp.value.slice(0,-1);else inp.value+=k;updateParticipantInfo();}}));
+window.addEventListener('online',()=>syncQueue(false));
+</script></body></html>"""
         self.send_text(html_doc, 200, "text/html; charset=utf-8")
 
     def public_stage_results_page(self, db: sqlite3.Connection, event_id: str) -> None:
@@ -4096,7 +4395,7 @@ h2{font-size:20px!important}
         rows = []
         for s in stages:
             stage_token = s['judge_token'] or ''
-            timing_url = f"/timing/{urllib.parse.quote(event_id)}?token={urllib.parse.quote(stage_token)}"
+            timing_url = f"/timing-lite/{urllib.parse.quote(event_id)}?token={urllib.parse.quote(stage_token)}"
             rows.append(f"<tr><td>{esc(s['sequence'])}</td><td><b>{esc(s['stage_code'])}</b></td><td>{esc(s['stage_name'])}</td><td>{esc(s['stage_type'])}</td><td>{esc(s['course_id'] or '')}</td><td>{esc(s['unit_label'] or '')}</td><td><a class='button primary' target='_blank' href='{timing_url}'>Секретная ссылка судьи</a><div class='muted small'><code>{esc(timing_url)}</code></div></td><td><form method='post' action='/admin/action' onsubmit=\"return confirm('Удалить этап?')\"><input type='hidden' name='action' value='delete_stage'><input type='hidden' name='tab' value='timing-module'><input type='hidden' name='event_id' value='{esc(event_id)}'><input type='hidden' name='stage_id' value='{esc(s['stage_id'])}'><button class='danger' type='submit'>Удалить</button></form></td></tr>")
         return f"""
         <p class='muted'>Этапы используются для веб-тайминга судей. В туризме это этапы с редактируемыми названиями; в беге можно создавать отсечки по километражу: 1 км, 2 км, 5 км, финиш.</p>
@@ -4111,7 +4410,7 @@ h2{font-size:20px!important}
           <label>Единица / подпись<input name='unit_label' placeholder='км / этап'></label>
           <div class='form-actions'><button class='primary' type='submit'>Добавить этап</button></div>
         </form>
-        <div class='toolbar'><a class='button' target='_blank' href='/timing/{urllib.parse.quote(event_id)}?token={urllib.parse.quote(event['event_token'])}'>Общий тайминг организатора</a><a class='button' target='_blank' href='/public/{urllib.parse.quote(event_id)}/stages'>Результаты этапов</a><form method='post' action='/admin/action' class='inline-form' onsubmit=\"return confirm('Очистить все результаты этапов?')\"><input type='hidden' name='action' value='clear_stage_results'><input type='hidden' name='tab' value='timing-module'><input type='hidden' name='event_id' value='{esc(event_id)}'><button class='danger' type='submit'>Очистить результаты этапов</button></form></div>
+        <div class='toolbar'><a class='button' target='_blank' href='/timing-lite/{urllib.parse.quote(event_id)}?token={urllib.parse.quote(event['event_token'])}'>Общий тайминг организатора</a><a class='button' target='_blank' href='/public/{urllib.parse.quote(event_id)}/stages'>Результаты этапов</a><form method='post' action='/admin/action' class='inline-form' onsubmit=\"return confirm('Очистить все результаты этапов?')\"><input type='hidden' name='action' value='clear_stage_results'><input type='hidden' name='tab' value='timing-module'><input type='hidden' name='event_id' value='{esc(event_id)}'><button class='danger' type='submit'>Очистить результаты этапов</button></form></div>
         <div class='table-wrap'><table><tr><th>№</th><th>Код</th><th>Название</th><th>Тип</th><th>Дистанция</th><th>Ед.</th><th>Ссылка</th><th></th></tr>{''.join(rows) or '<tr><td colspan=8>Этапов пока нет</td></tr>'}</table></div>
         """
 
@@ -4834,8 +5133,6 @@ h2{font-size:20px!important}
         html_parts.append("<form method='post' action='/admin/action' class='card compact'>")
         html_parts.append("<input type='hidden' name='action' value='create_event'>")
         html_parts.append(f"<label>Название<input name='event_name' value='Тестовая тренировка'></label><label>Дата старта<input name='start_date' type='date'></label><label>Место проведения<input name='location' placeholder='город / район'></label><label>Тип мероприятия{event_type_select_html('event_type','Ориентирование')}</label><label>Видимость<select name='visibility'><option value='PUBLIC'>Публичное</option><option value='PRIVATE'>Скрытое</option></select></label>")
-        html_parts.append(f"<label>Адрес сервера для QR/мобильных приложений<input name='server_url' value='{esc(public_base_url())}'></label>")
-        html_parts.append(f"<p class='muted'>Авто LAN: <code>{esc(public_base_url())}</code></p>")
         html_parts.append("<label>Режим старта<select name='start_mode'><option value='SELF_START'>Самостарт</option><option value='PROTOCOL_START'>Старт по протоколу</option></select></label>")
         html_parts.append("<label>Финишный КП<input name='finish_cp_id' value='FINISH'></label>")
         html_parts.append("<input type='hidden' name='max_course_time_sec' value='7200'>")
@@ -4855,7 +5152,7 @@ h2{font-size:20px!important}
         html_parts.append("<main class='content'>")
         html_parts.append("<h1>Кабинет организатора</h1>")
         html_parts.append(f"<p class='muted'>Вы вошли как <b>{esc(org.get('display_name'))}</b> ({esc(org.get('email'))}). <a href='/logout'>Выйти</a></p>")
-        html_parts.append("<p class='muted'>Все основные действия выполняются кнопками. Консоль нужна только для запуска сервера.</p>")
+        html_parts.append("")
         if org.get("is_admin"):
             html_parts.extend(self.admin_organizer_requests_section(db))
         if not selected:
@@ -4967,8 +5264,6 @@ h2{font-size:20px!important}
         out.append(self.option("PRIVATE", "Скрытое", event.get("visibility") or "PUBLIC"))
         out.append("</select></label>")
         out.append(f"<label>Описание<textarea name='description'>{esc(event.get('description') or '')}</textarea></label>")
-        out.append(f"<label>Адрес сервера для QR/мобильных приложений<input name='server_url' value='{esc(mobile_server_url(event.get('server_url')))}'></label>")
-        out.append(f"<p class='muted'>Автоопределённый адрес ноутбука: <code>{esc(public_base_url())}</code>. Если телефон не подключается, проверьте, что он в той же Wi‑Fi сети.</p>")
         out.append("<label>Режим старта<select name='start_mode'>")
         out.append(self.option("SELF_START", "Самостарт", event["start_mode"]))
         out.append(self.option("PROTOCOL_START", "Старт по протоколу", event["start_mode"]))
@@ -5016,7 +5311,7 @@ h2{font-size:20px!important}
         out.append("<div id='cp-list'></div>")
         out.append(self.cp_table(cps, event))
         out.append("<details id='qr-print-block'><summary>Печать QR и ссылки подключения</summary>")
-        out.append("<p class='muted'>QR подключения относится к конкретному соревнованию, потому что содержит адрес сервера и токен. QR-коды КП — многоразовые, без координат и без event_id.</p>")
+        out.append("")
         out.append("<h3>QR для Android/iOS-приложения</h3>")
         out.append(f"<textarea readonly onclick='this.select()'>{esc(event_payload)}</textarea>")
         out.append("<h3>QR для Web/PWA участника</h3>")

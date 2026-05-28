@@ -23,6 +23,7 @@ import android.nfc.NfcAdapter;
 import android.nfc.Tag;
 import android.nfc.tech.Ndef;
 import android.nfc.tech.NdefFormatable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.Gravity;
@@ -55,6 +56,9 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 
 public class MainActivity extends Activity {
     private static final int QR_SCAN_REQUEST = 501;
@@ -65,6 +69,7 @@ public class MainActivity extends Activity {
     private String pendingNfcPayload = "";
     private String pendingScanMode = "";
     private String pendingScanPrompt = "";
+    private String currentTab = "events";
     private final int C_BG = Color.rgb(245, 247, 251);
     private final int C_CARD = Color.WHITE;
     private final int C_TEXT = Color.rgb(23, 32, 51);
@@ -80,7 +85,7 @@ public class MainActivity extends Activity {
         db = new JudgeDb(this);
         nfcAdapter = NfcAdapter.getDefaultAdapter(this);
         requestBasicPermissions();
-        showHome();
+        routeStartScreen();
     }
 
     @Override protected void onResume() {
@@ -161,7 +166,7 @@ public class MainActivity extends Activity {
         root.setPadding(dp(16), systemBarHeight("status_bar_height") + dp(14), dp(16), systemBarHeight("navigation_bar_height") + dp(18));
         scroll.addView(root);
 
-        TextView app = text("Постановщик КП", 13, true);
+        TextView app = text("Организатор", 13, true);
         app.setTextColor(C_PRIMARY);
         app.setGravity(Gravity.CENTER_HORIZONTAL);
         root.addView(app);
@@ -258,43 +263,414 @@ public class MainActivity extends Activity {
         return b;
     }
 
+    private void routeStartScreen() {
+        if (prefs.getString("judge_direct_timing_url", "").length() > 0) {
+            openWeb(prefs.getString("judge_direct_timing_url", ""));
+            return;
+        }
+        if (prefs.getString("organizer_token", "").isEmpty() && prefs.getString("event_id", "").isEmpty()) {
+            showLoginPage();
+        } else if (!prefs.getString("organizer_token", "").isEmpty() && prefs.getString("event_id", "").isEmpty()) {
+            showEventsPage();
+        } else {
+            showEventMenuPage();
+        }
+    }
+
+    private Button smallNavButton(String label, String tab) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(13);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setTextColor(tab.equals(currentTab) ? Color.WHITE : C_TEXT);
+        b.setBackground(tab.equals(currentTab) ? bg(C_PRIMARY, 999) : bgStroke(Color.WHITE, 999, Color.rgb(203, 213, 225)));
+        b.setOnClickListener(v -> {
+            if ("events".equals(tab)) showEventsPage();
+            else if ("menu".equals(tab)) showEventMenuPage();
+            else if ("timing".equals(tab)) showTimingPage();
+            else if ("placement".equals(tab)) showPlacementPage();
+            else if ("settings".equals(tab)) showSettingsPage();
+        });
+        return b;
+    }
+
+    private void bottomMenu() {
+        LinearLayout nav = new LinearLayout(this);
+        nav.setOrientation(LinearLayout.HORIZONTAL);
+        nav.setGravity(Gravity.CENTER);
+        nav.setPadding(0, dp(8), 0, dp(4));
+        String[][] items = new String[][]{
+                {"События", "events"},
+                {"Меню", "menu"},
+                {"Тайминг", "timing"},
+                {"КП", "placement"},
+                {"Ещё", "settings"}
+        };
+        for (String[] it : items) {
+            Button b = smallNavButton(it[0], it[1]);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+            lp.setMargins(dp(2), 0, dp(2), 0);
+            nav.addView(b, lp);
+        }
+        root.addView(nav);
+    }
+
+    private boolean isUpcoming(JSONObject e) {
+        String d = e.optString("start_date", "");
+        if (d == null || d.isEmpty()) return true;
+        String today = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+        return d.compareTo(today) >= 0;
+    }
+
+    private JSONArray sortedEvents(JSONArray src, boolean upcoming) throws Exception {
+        ArrayList<JSONObject> list = new ArrayList<>();
+        for (int i = 0; i < src.length(); i++) {
+            JSONObject e = src.getJSONObject(i);
+            if (isUpcoming(e) == upcoming) list.add(e);
+        }
+        Collections.sort(list, (a, b) -> {
+            String da = a.optString("start_date", "");
+            String dbs = b.optString("start_date", "");
+            int cmp = da.compareTo(dbs);
+            return upcoming ? cmp : -cmp;
+        });
+        JSONArray out = new JSONArray();
+        for (JSONObject e : list) out.put(e);
+        return out;
+    }
+
+    private void addEventCard(JSONObject e) {
+        LinearLayout c = card();
+        c.addView(text(e.optString("event_name", e.optString("event_id")), 18, true));
+        String meta = e.optString("start_date", "дата не указана");
+        if (!e.optString("location", "").isEmpty()) meta += " · " + e.optString("location");
+        c.addView(muted(meta));
+        c.addView(muted(e.optString("event_id")));
+        final JSONObject ev = e;
+        Button open = new Button(this);
+        open.setText("Открыть мероприятие");
+        open.setAllCaps(false);
+        open.setTextColor(Color.WHITE);
+        open.setTypeface(Typeface.DEFAULT_BOLD);
+        open.setBackground(bg(C_PRIMARY, 14));
+        open.setOnClickListener(v -> connectOrganizerEvent(ev));
+        c.addView(open);
+    }
+
     private void showHome() {
-        base("Главный экран");
-        String server = prefs.getString("server_url", "");
-        String eventName = prefs.getString("event_name", prefs.getString("event_id", ""));
-        int pending = db.unsyncedCount();
-        int total = db.totalCount();
+        routeStartScreen();
+    }
 
-        LinearLayout status = card();
-        status.addView(text(eventName.isEmpty() ? "Соревнование не подключено" : eventName, 19, true));
-        status.addView(muted(server.isEmpty() ? "Сервер не задан" : server));
-        status.addView(muted("Локально сохранено постановок: " + total));
-        status.addView(pill(pending == 0 ? "Все координаты выгружены" : "Ожидают выгрузки: " + pending, pending == 0 ? C_OK : C_WARN));
+    private void showLoginPage() {
+        base("Вход");
+        LinearLayout info = card();
+        info.addView(text("Вход организатора", 19, true));
+        info.addView(muted("Введите email и пароль организатора. Уникальная ссылка / QR используется отдельно — для быстрого подключения мероприятия или входа судьи этапа."));
 
-        if (!pendingNfcPayload.isEmpty()) {
-            LinearLayout nfc = card();
-            nfc.addView(text("Ожидаю NFC-метку для записи", 17, true));
-            nfc.addView(muted("Приложите телефон к чистой NFC-метке КП."));
+        EditText email = input("email организатора");
+        email.setInputType(InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        EditText password = input("пароль");
+        password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        root.addView(email);
+        root.addView(password);
+
+        btn("Войти как организатор", v -> {
+            try {
+                JSONObject data = new JSONObject();
+                data.put("email", email.getText().toString().trim());
+                data.put("password", password.getText().toString());
+                data.put("device_name", android.os.Build.MODEL);
+                String savedBase = cleanUrl(prefs.getString("server_url", ""));
+                final String baseUrl = savedBase.isEmpty() ? "https://marks.24virtual-tour.ru" : savedBase;
+                postJson(baseUrl + "/api/organizer/mobile/login", data, obj -> runOnUiThread(() -> {
+                    try {
+                        prefs.edit()
+                                .putString("server_url", baseUrl)
+                                .putString("organizer_token", obj.optString("organizer_token"))
+                                .putString("organizer_name", obj.optJSONObject("organizer") == null ? "" : obj.optJSONObject("organizer").optString("display_name"))
+                                .putString("organizer_events_json", obj.optJSONArray("events") == null ? "[]" : obj.optJSONArray("events").toString())
+                                .apply();
+                        toast("Вход выполнен");
+                        showEventsPage();
+                    } catch (Exception e) {
+                        toast(e.getMessage());
+                    }
+                }));
+            } catch (Exception e) {
+                toast(e.getMessage());
+            }
+        });
+        secondaryBtn("Войти по уникальной ссылке / QR", v -> startQrScan("EVENT", "QR или ссылка организатора/судьи этапа"));
+
+        LinearLayout judge = card();
+        judge.addView(text("Судья этапа", 17, true));
+        judge.addView(muted("Если судья входит по уникальной ссылке этапа, после подключения сразу откроется веб-тайминг. Записи тайминга будут храниться локально в телефоне до выгрузки на сервер."));
+    }
+
+    private void showOrganizerLogin() {
+        showLoginPage();
+    }
+
+    private void showOrganizerEvents() {
+        showEventsPage();
+    }
+
+    private void showEventsPage() {
+        currentTab = "events";
+        base("Мероприятия");
+        String token = prefs.getString("organizer_token", "");
+        if (token.isEmpty()) {
+            LinearLayout c = card();
+            c.addView(text("Вход не выполнен", 18, true));
+            c.addView(muted("Войдите как организатор или подключитесь по уникальной ссылке."));
+            btn("Войти", v -> showLoginPage());
+            secondaryBtn("Подключиться по ссылке / QR", v -> startQrScan("EVENT", "QR или ссылка организатора"));
+            return;
         }
 
-        LinearLayout main = card();
-        main.addView(text("Быстрый сценарий", 18, true));
-        main.addView(muted("1. Подключите соревнование по QR. 2. Загрузите КП. 3. На месте сканируйте QR/NFC КП и сохраняйте координаты."));
+        LinearLayout top = card();
+        top.addView(text("Ваши мероприятия", 19, true));
+        top.addView(muted("Актуальные мероприятия показаны сверху: ближайшее — первым, затем последующие по планируемой дате проведения. Прошедшие находятся ниже."));
+        btn("Обновить список", v -> fetchOrganizerEvents());
+        secondaryBtn("Создать новое мероприятие", v -> showCreateEventPage());
 
-        btn("1. Подключить соревнование через QR", v -> startQrScan("EVENT", "QR соревнования"));
-        secondaryBtn("Подключить / создать вручную", v -> showEventForm());
-        btn("2. Загрузить список КП с сервера", v -> fetchEventBundle());
-        btn("3. Начать постановку КП", v -> showPlacementStart());
-        secondaryBtn("Список КП к постановке", v -> showCpChecklist());
-        warnBtn("Выгрузить постановку на сервер (" + pending + ")", v -> syncPlacements());
-        secondaryBtn("Журнал локальной постановки", v -> showLocalPlacements());
-        secondaryBtn("Комплект QR/NFC для КП", v -> showKitCpForm());
-        secondaryBtn("Показать QR соревнования", v -> showEventQr());
-        secondaryBtn("Панель секретариата", v -> showAdminInfo());
+        try {
+            JSONArray arr = new JSONArray(prefs.getString("organizer_events_json", "[]"));
+            JSONArray upcoming = sortedEvents(arr, true);
+            JSONArray past = sortedEvents(arr, false);
 
-        LinearLayout hint = card();
-        hint.addView(text("Offline-first", 16, true));
-        hint.addView(muted("Интернет нужен только для подключения/выгрузки. На местности координаты КП сохраняются на телефоне и синхронизируются позже."));
+            LinearLayout up = card();
+            up.addView(text("Актуальные", 18, true));
+            if (upcoming.length() == 0) up.addView(muted("Актуальных мероприятий пока нет."));
+            for (int i = 0; i < upcoming.length(); i++) addEventCard(upcoming.getJSONObject(i));
+
+            LinearLayout old = card();
+            old.addView(text("Прошедшие", 18, true));
+            if (past.length() == 0) old.addView(muted("Прошедших мероприятий пока нет."));
+            for (int i = 0; i < past.length(); i++) addEventCard(past.getJSONObject(i));
+        } catch (Exception e) {
+            toast(e.getMessage());
+        }
+        bottomMenu();
+    }
+
+    private void fetchOrganizerEvents() {
+        String token = prefs.getString("organizer_token", "");
+        if (token.isEmpty()) {
+            showOrganizerLogin();
+            return;
+        }
+        getJson(cleanUrl(prefs.getString("server_url", "")) + "/api/organizer/mobile/events?token=" + enc(token), obj -> runOnUiThread(() -> {
+            try {
+                prefs.edit().putString("organizer_events_json", obj.optJSONArray("events") == null ? "[]" : obj.optJSONArray("events").toString()).apply();
+                toast("Список обновлён");
+                showOrganizerEvents();
+            } catch (Exception e) {
+                toast(e.getMessage());
+            }
+        }));
+    }
+
+    private void connectOrganizerEvent(JSONObject e) {
+        prefs.edit()
+                .putString("event_id", e.optString("event_id"))
+                .putString("event_name", e.optString("event_name"))
+                .putString("server_url", cleanUrl(e.optString("server_url", prefs.getString("server_url", ""))))
+                .putString("event_token", e.optString("event_token"))
+                .putString("timing_url", cleanUrl(e.optString("server_url", prefs.getString("server_url", ""))) + "/timing-lite/" + e.optString("event_id") + "?token=" + e.optString("event_token"))
+                .apply();
+        toast("Мероприятие подключено");
+        showEventMenuPage();
+    }
+
+    private boolean handleOrganizerConnectUrl(String raw) {
+        try {
+            Uri u = Uri.parse(raw);
+            if ((raw.contains("/timing/") || raw.contains("/timing-lite/")) && u.getQueryParameter("token") != null) {
+                String serverOnly = u.getScheme() + "://" + u.getHost();
+                if (u.getPort() > 0) serverOnly += ":" + u.getPort();
+                String cleanTiming = raw.replace("/timing/", "/timing-lite/");
+                prefs.edit().putString("server_url", cleanUrl(serverOnly)).putString("judge_direct_timing_url", cleanTiming).apply();
+                toast("Открываю веб-тайминг судьи");
+                openWeb(cleanTiming);
+                return true;
+            }
+            String eventId = u.getQueryParameter("event_id");
+            String token = u.getQueryParameter("token");
+            if (eventId == null || token == null) return false;
+            String server = u.getScheme() + "://" + u.getHost();
+            if (u.getPort() > 0) server += ":" + u.getPort();
+            prefs.edit()
+                    .putString("server_url", cleanUrl(server))
+                    .putString("event_id", eventId)
+                    .putString("event_token", token)
+                    .putString("event_name", eventId)
+                    .putString("timing_url", cleanUrl(server) + "/timing-lite/" + eventId + "?token=" + token)
+                    .apply();
+            toast("Подключено по уникальной ссылке");
+            fetchEventBundle();
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void showWebTimingLinks() {
+        showTimingPage();
+    }
+
+    private void fetchTimingLinks() {
+        String url = cleanUrl(prefs.getString("server_url", "")) + "/api/organizer/mobile/timing-links?token=" + enc(prefs.getString("organizer_token", "")) + "&event_id=" + enc(prefs.getString("event_id", ""));
+        getJson(url, obj -> runOnUiThread(() -> {
+            try {
+                prefs.edit().putString("timing_links_json", obj.optJSONArray("links") == null ? "[]" : obj.optJSONArray("links").toString()).apply();
+                toast("Ссылки тайминга загружены");
+                showWebTimingLinks();
+            } catch (Exception e) {
+                toast(e.getMessage());
+            }
+        }));
+    }
+
+    private void openWeb(String url) {
+        Intent i = new Intent(this, WebTimingActivity.class);
+        i.putExtra("url", url);
+        startActivity(i);
+    }
+
+    private void showCreateEventPage() {
+        currentTab = "events";
+        base("Создать мероприятие");
+        EditText name = input("Название мероприятия");
+        EditText date = input("Дата проведения, например 2026-05-17");
+        EditText location = input("Место проведения");
+        root.addView(name);
+        root.addView(date);
+        root.addView(location);
+        btn("Создать", v -> {
+            try {
+                JSONObject data = new JSONObject();
+                data.put("event_name", name.getText().toString().trim());
+                data.put("start_date", date.getText().toString().trim());
+                data.put("location", location.getText().toString().trim());
+                data.put("start_mode", "SELF_START");
+                data.put("finish_cp_id", "FINISH");
+                data.put("organizer_token", prefs.getString("organizer_token", ""));
+                String server = cleanUrl(prefs.getString("server_url", ""));
+                postJson(server + "/api/organizer/mobile/events/create", data, obj -> runOnUiThread(() -> {
+                    try {
+                        JSONObject e = obj.getJSONObject("event");
+                        prefs.edit()
+                                .putString("event_id", e.optString("event_id"))
+                                .putString("event_name", e.optString("event_name"))
+                                .putString("event_token", e.optString("event_token"))
+                                .putString("timing_url", server + "/timing-lite/" + e.optString("event_id") + "?token=" + e.optString("event_token"))
+                                .apply();
+                        if (obj.optJSONArray("events") != null) prefs.edit().putString("organizer_events_json", obj.optJSONArray("events").toString()).apply();
+                        toast("Мероприятие создано");
+                        showEventMenuPage();
+                    } catch (Exception ex) {
+                        toast(ex.getMessage());
+                    }
+                }));
+            } catch (Exception e) {
+                toast(e.getMessage());
+            }
+        });
+        secondaryBtn("Назад", v -> showEventsPage());
+        bottomMenu();
+    }
+
+    private void showEventMenuPage() {
+        currentTab = "menu";
+        base("Меню мероприятия");
+        String eventName = prefs.getString("event_name", prefs.getString("event_id", ""));
+        LinearLayout c = card();
+        c.addView(text(eventName.isEmpty() ? "Мероприятие не выбрано" : eventName, 20, true));
+        c.addView(muted(prefs.getString("event_id", "")));
+        c.addView(muted(prefs.getString("server_url", "")));
+        if (eventName.isEmpty()) {
+            btn("Выбрать мероприятие", v -> showEventsPage());
+            bottomMenu();
+            return;
+        }
+
+        btn("Открыть веб-тайминг", v -> showTimingPage());
+        btn("Начать постановку КП", v -> showPlacementPage());
+        secondaryBtn("GPS / live / веб-панель", v -> showSettingsPage());
+
+        LinearLayout note = card();
+        note.addView(text("Участники и стартовый протокол", 17, true));
+        note.addView(muted("В приложении организатора не редактируем участников. Регистрация может идти самостоятельно, а правки стартового протокола лучше делать в веб-панели с ноутбука."));
+        bottomMenu();
+    }
+
+    private void showTimingPage() {
+        currentTab = "timing";
+        base("Веб-тайминг");
+        String server = cleanUrl(prefs.getString("server_url", ""));
+        String eventId = prefs.getString("event_id", "");
+        if (server.isEmpty() || eventId.isEmpty()) {
+            LinearLayout c = card();
+            c.addView(text("Мероприятие не подключено", 17, true));
+            c.addView(muted("Выберите мероприятие или подключитесь по уникальной ссылке."));
+            btn("Выбрать мероприятие", v -> showEventsPage());
+            bottomMenu();
+            return;
+        }
+        LinearLayout info = card();
+        info.addView(text("Тайминг этапов", 18, true));
+        info.addView(muted("Открывается отдельная страница веб-тайминга. Время синхронизируется с сервером, а записи судьи хранятся локально в телефоне до выгрузки."));
+        String token = prefs.getString("organizer_token", "");
+        if (!token.isEmpty()) secondaryBtn("Загрузить ссылки этапов", v -> fetchTimingLinks());
+        String direct = prefs.getString("timing_url", server + "/timing-lite/" + eventId + "?token=" + prefs.getString("event_token", ""));
+        btn("Открыть общий веб-тайминг", v -> openWeb(direct));
+        try {
+            JSONArray links = new JSONArray(prefs.getString("timing_links_json", "[]"));
+            for (int i = 0; i < links.length(); i++) {
+                JSONObject l = links.getJSONObject(i);
+                final String url = l.optString("url");
+                secondaryBtn(l.optString("title", "Этап"), v -> openWeb(url));
+            }
+        } catch (Exception ignored) {}
+        bottomMenu();
+    }
+
+    private void showPlacementPage() {
+        currentTab = "placement";
+        base("Постановка КП");
+        LinearLayout c = card();
+        c.addView(text("Постановка контрольных пунктов", 18, true));
+        c.addView(muted("Это отдельный режим для постановщика. Можно загрузить список КП, работать офлайн и выгрузить координаты позже."));
+        btn("Загрузить список КП", v -> fetchEventBundle());
+        btn("Начать постановку КП", v -> showPlacementStart());
+        secondaryBtn("Список КП", v -> showCpChecklist());
+        secondaryBtn("Журнал постановки", v -> showLocalPlacements());
+        warnBtn("Выгрузить постановку на сервер (" + db.unsyncedCount() + ")", v -> syncPlacements());
+        bottomMenu();
+    }
+
+    private void showSettingsPage() {
+        currentTab = "settings";
+        base("Ещё");
+        String server = cleanUrl(prefs.getString("server_url", ""));
+        String eventId = prefs.getString("event_id", "");
+        LinearLayout c = card();
+        c.addView(text("Ссылки и настройки", 18, true));
+        c.addView(muted("Веб-панель оставляем для ноутбука и iPhone. Основная работа тайминга на Android — через встроенный экран веб-тайминга."));
+        if (!server.isEmpty() && !eventId.isEmpty()) {
+            secondaryBtn("Открыть веб-панель", v -> openWeb(server + "/admin"));
+            secondaryBtn("Открыть карточку мероприятия", v -> openWeb(server + "/event/" + eventId));
+            secondaryBtn("Открыть live", v -> openWeb(server + "/public/" + eventId));
+            secondaryBtn("Показать QR события", v -> showEventQr());
+        }
+        secondaryBtn("Подключить другое мероприятие", v -> showEventsPage());
+        warnBtn("Выйти из организатора", v -> {
+            prefs.edit().remove("organizer_token").remove("organizer_events_json").remove("event_id").remove("event_name").remove("event_token").remove("timing_url").remove("judge_direct_timing_url").apply();
+            showLoginPage();
+        });
+        bottomMenu();
     }
 
     private void showEventForm() {
@@ -756,16 +1132,28 @@ public class MainActivity extends Activity {
 
     private void handleScanPayload(String raw, String source) {
         try {
+            raw = raw == null ? "" : raw.trim();
+            if (raw.startsWith("http://") || raw.startsWith("https://")) {
+                if (handleOrganizerConnectUrl(raw)) return;
+                openWeb(raw);
+                return;
+            }
             JSONObject o = new JSONObject(raw);
-            if ("event_connect".equals(o.optString("type"))) {
+            if ("event_connect".equals(o.optString("type")) || "organizer_event_connect".equals(o.optString("type"))) {
                 prefs.edit()
                         .putString("event_id", o.optString("event_id"))
                         .putString("event_name", o.optString("event_name"))
                         .putString("server_url", cleanUrl(o.optString("server_url")))
                         .putString("event_token", o.optString("event_token"))
                         .putString("event_qr", o.toString())
+                        .putString("timing_url", o.optString("timing_url"))
                         .apply();
-                toast("Соревнование подключено");
+                toast("Событие подключено");
+                if (o.optBoolean("judge_mode") || "stage_judge_connect".equals(o.optString("type"))) {
+                    prefs.edit().putString("judge_direct_timing_url", o.optString("timing_url")).apply();
+                    openWeb(o.optString("timing_url"));
+                    return;
+                }
                 fetchEventBundle();
                 return;
             }
