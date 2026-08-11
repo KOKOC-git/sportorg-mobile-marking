@@ -4,11 +4,7 @@ import AVFoundation
 import Network
 
 struct AppState: Codable {
-#if targetEnvironment(simulator)
-    var serverURL: String = "http://127.0.0.1:8080"
-#else
     var serverURL: String = "https://marks.24virtual-tour.ru"
-#endif
     var eventId: String = ""
     var eventToken: String = ""
     var eventName: String = ""
@@ -57,7 +53,13 @@ final class Store: ObservableObject {
     private let lastSyncKey = "ios_native_last_sync_v1"
     init() { load() }
     func load() {
-        if let data = UserDefaults.standard.data(forKey: stateKey), let s = try? JSONDecoder().decode(AppState.self, from: data) { state = s }
+        if let data = UserDefaults.standard.data(forKey: stateKey), let s = try? JSONDecoder().decode(AppState.self, from: data) {
+            state = s
+            if state.serverURL == "http://127.0.0.1:8080" || state.serverURL == "http://localhost:8080" {
+                state.serverURL = "https://marks.24virtual-tour.ru"
+                save()
+            }
+        }
         if let data = UserDefaults.standard.data(forKey: pointsKey), let p = try? JSONDecoder().decode([TrackPoint].self, from: data) { points = p }
         if let data = UserDefaults.standard.data(forKey: marksKey), let m = try? JSONDecoder().decode([CourseMark].self, from: data) { marks = m }
         if let data = UserDefaults.standard.data(forKey: historyKey), let h = try? JSONDecoder().decode([MarkHistoryItem].self, from: data) { markHistory = h }

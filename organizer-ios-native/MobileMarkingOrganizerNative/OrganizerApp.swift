@@ -376,7 +376,13 @@ struct OrganizerAPI {
 
 @MainActor
 final class OrganizerStore: ObservableObject {
-    @Published var serverURL = UserDefaults.standard.string(forKey: "organizer.serverURL") ?? "http://127.0.0.1:8080"
+    @Published var serverURL: String = {
+        let saved = UserDefaults.standard.string(forKey: "organizer.serverURL")
+        if saved == "http://127.0.0.1:8080" || saved == "http://localhost:8080" {
+            return "https://marks.24virtual-tour.ru"
+        }
+        return saved ?? "https://marks.24virtual-tour.ru"
+    }()
     @Published var email = UserDefaults.standard.string(forKey: "organizer.email") ?? ""
     @Published var token = UserDefaults.standard.string(forKey: "organizer.token") ?? ""
     @Published var organizer: Organizer?
@@ -579,7 +585,7 @@ struct OrganizerLoginView: View {
                     Button { Task { await store.login(password: password) } } label: {
                         HStack { Spacer(); if store.isLoading { ProgressView().tint(.white) } else { Text("Войти").bold() }; Spacer() }
                     }.buttonStyle(.borderedProminent).controlSize(.large).disabled(store.email.isEmpty || password.isEmpty || store.isLoading)
-                    Text("Для iPhone укажите LAN-адрес Mac, например http://192.168.1.10:8080").font(.footnote).foregroundStyle(.secondary)
+                    Text("Рабочий сервер: https://marks.24virtual-tour.ru").font(.footnote).foregroundStyle(.secondary)
                 }.padding(24)
             }.background(Color(.systemGroupedBackground))
         }
