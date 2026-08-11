@@ -1393,6 +1393,51 @@ class Handler(BaseHTTPRequestHandler):
         ).fetchone()
         return row_to_dict(updated)
 
+    def organizer_mobile_issue_marks(self, db: sqlite3.Connection, org: Dict[str, Any], event_id: str) -> List[Dict[str, Any]]:
+        event = get_event(db, event_id)
+        if not event:
+            raise HttpError(404, "EVENT_NOT_FOUND", "Событие не найдено")
+        if not self.event_belongs_to_organizer(event, org):
+            raise HttpError(403, "FORBIDDEN", "Нет доступа к событию")
+        rows = db.execute(
+            """
+            SELECT m.mark_id,m.event_id,m.participant_id,m.bib_number,m.cp_id,m.mark_type,m.timestamp_device,
+                   m.device_accuracy_m,m.distance_to_cp_m,m.status,m.flags_json,
+                   p.last_name,p.first_name,p.middle_name,p.group_name,p.course_id
+            FROM marks m LEFT JOIN participants p
+              ON p.event_id=m.event_id AND p.participant_id=m.participant_id
+            WHERE m.event_id=? AND m.status!='OK'
+            ORDER BY m.received_at DESC LIMIT 500
+            """,
+            (event_id,),
+        ).fetchall()
+        return rows_to_dicts(rows)
+
+    def organizer_mobile_accept_mark(self, db: sqlite3.Connection, org: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
+        event_id = str(data.get("event_id") or "")
+        mark_id = str(data.get("mark_id") or "")
+        event = get_event(db, event_id)
+        if not event:
+            raise HttpError(404, "EVENT_NOT_FOUND", "Событие не найдено")
+        if not self.event_belongs_to_organizer(event, org):
+            raise HttpError(403, "FORBIDDEN", "Нет доступа к событию")
+        mark = db.execute("SELECT * FROM marks WHERE event_id=? AND mark_id=?", (event_id, mark_id)).fetchone()
+        if not mark:
+            raise HttpError(404, "MARK_NOT_FOUND", "Отметка не найдена")
+        try:
+            flags = json.loads(mark["flags_json"] or "[]")
+            if not isinstance(flags, list):
+                flags = []
+        except Exception:
+            flags = []
+        if "ADMIN_ACCEPTED" not in flags:
+            flags.append("ADMIN_ACCEPTED")
+        db.execute(
+            "UPDATE marks SET status='OK',flags_json=? WHERE event_id=? AND mark_id=?",
+            (json.dumps(flags, ensure_ascii=False), event_id, mark_id),
+        )
+        return row_to_dict(db.execute("SELECT * FROM marks WHERE event_id=? AND mark_id=?", (event_id, mark_id)).fetchone())
+
     def organizer_mobile_timing_links(self, db: sqlite3.Connection, event: Dict[str, Any]) -> List[Dict[str, Any]]:
         event_id = event["event_id"]
         rows = rows_to_dicts(db.execute("SELECT * FROM event_stages WHERE event_id=? AND is_active=1 ORDER BY sequence,stage_code", (event_id,)).fetchall())
@@ -2240,6 +2285,12 @@ class Handler(BaseHTTPRequestHandler):
                         raise HttpError(403, "FORBIDDEN", "Нет доступа к событию")
                     self.send_json({"ok": True, "event": event, "links": self.organizer_mobile_timing_links(db, event)})
                     return
+                if path == "/api/organizer/mobile/issues":
+                    token = query.get("token", [""])[0]
+                    event_id = query.get("event_id", [""])[0]
+                    org = self.require_mobile_organizer(db, token)
+                    self.send_json({"ok": True, "marks": self.organizer_mobile_issue_marks(db, org, event_id)})
+                    return
                 if path == "/logout":
                     if not self.current_organizer(db):
                         self.clear_session_cookie_and_redirect("/")
@@ -2532,6 +2583,13 @@ class Handler(BaseHTTPRequestHandler):
                     org = self.require_mobile_organizer(db, token)
                     updated = self.organizer_mobile_set_participant_status(db, org, data)
                     self.send_json({"ok": True, "participant": updated})
+                    return
+
+                if path == "/api/organizer/mobile/marks/accept":
+                    token = str(data.get("organizer_token") or self.token(query, data) or "")
+                    org = self.require_mobile_organizer(db, token)
+                    mark = self.organizer_mobile_accept_mark(db, org, data)
+                    self.send_json({"ok": True, "mark": mark})
                     return
 
                 if path == "/api/events":

@@ -68,6 +68,31 @@ struct LiveParticipant: Codable, Identifiable {
     }
 }
 
+struct OrganizerMark: Codable, Identifiable {
+    let markId: String
+    let participantId: String?
+    let bibNumber: Int?
+    let cpId: String
+    let markType: String?
+    let timestampDevice: String?
+    let deviceAccuracyM: Double?
+    let distanceToCpM: Double?
+    let status: String
+    let flagsJson: String?
+    let lastName: String?
+    let firstName: String?
+    let groupName: String?
+
+    var id: String { markId }
+    var name: String { [lastName, firstName].compactMap { $0 }.joined(separator: " ") }
+    enum CodingKeys: String, CodingKey {
+        case markId = "mark_id"; case participantId = "participant_id"; case bibNumber = "bib_number"
+        case cpId = "cp_id"; case markType = "mark_type"; case timestampDevice = "timestamp_device"
+        case deviceAccuracyM = "device_accuracy_m"; case distanceToCpM = "distance_to_cp_m"
+        case status; case flagsJson = "flags_json"; case lastName = "last_name"; case firstName = "first_name"; case groupName = "group_name"
+    }
+}
+
 struct LoginResponse: Codable {
     let organizerToken: String
     let organizer: Organizer
@@ -78,6 +103,8 @@ struct LoginResponse: Codable {
 struct EventsResponse: Codable { let events: [OrganizerEvent] }
 struct ResultsResponse: Codable { let participants: [LiveParticipant] }
 struct StatusResponse: Codable { let participant: LiveParticipant }
+struct IssuesResponse: Codable { let marks: [OrganizerMark] }
+struct MarkResponse: Codable { let mark: OrganizerMark }
 struct APIErrorResponse: Codable { let message: String? }
 
 enum OrganizerAPIError: LocalizedError {
@@ -136,6 +163,17 @@ struct OrganizerAPI {
         ])
         return response.participant
     }
+
+    func issues(token: String, eventId: String) async throws -> [OrganizerMark] {
+        let tokenValue = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
+        let eventValue = eventId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? eventId
+        let response: IssuesResponse = try await request("/api/organizer/mobile/issues?token=\(tokenValue)&event_id=\(eventValue)")
+        return response.marks
+    }
+
+    func acceptMark(token: String, eventId: String, markId: String) async throws {
+        let _: MarkResponse = try await request("/api/organizer/mobile/marks/accept", method: "POST", body: ["organizer_token": token, "event_id": eventId, "mark_id": markId])
+    }
 }
 
 @MainActor
@@ -146,6 +184,7 @@ final class OrganizerStore: ObservableObject {
     @Published var organizer: Organizer?
     @Published var events: [OrganizerEvent] = []
     @Published var participants: [LiveParticipant] = []
+    @Published var issueMarks: [OrganizerMark] = []
     @Published var isLoading = false
     @Published var errorMessage = ""
 
@@ -173,8 +212,24 @@ final class OrganizerStore: ObservableObject {
 
     func loadResults(event: OrganizerEvent) async {
         errorMessage = ""
-        do { participants = try await OrganizerAPI(baseURL: serverURL).results(eventId: event.eventId) }
+        do {
+            let api = OrganizerAPI(baseURL: serverURL)
+            participants = try await api.results(eventId: event.eventId)
+            issueMarks = try await api.issues(token: token, eventId: event.eventId)
+        }
         catch { errorMessage = error.localizedDescription }
+    }
+
+    func acceptMark(_ mark: OrganizerMark, event: OrganizerEvent) async -> Bool {
+        isLoading = true; errorMessage = ""
+        do {
+            try await OrganizerAPI(baseURL: serverURL).acceptMark(token: token, eventId: event.eventId, markId: mark.markId)
+            await loadResults(event: event)
+            isLoading = false
+            return true
+        } catch {
+            errorMessage = error.localizedDescription; isLoading = false; return false
+        }
     }
 
     func setStatus(_ status: String, participant: LiveParticipant, event: OrganizerEvent) async -> Bool {
@@ -192,7 +247,7 @@ final class OrganizerStore: ObservableObject {
     }
 
     func logout() {
-        token = ""; organizer = nil; events = []; participants = []
+        token = ""; organizer = nil; events = []; participants = []; issueMarks = []
         UserDefaults.standard.removeObject(forKey: "organizer.token")
     }
 }
@@ -284,6 +339,13 @@ struct EventOperationsView: View {
                     StatTile(value: finished, title: "Финиш", color: .green)
                 }.listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
             }
+            Section("Контроль") {
+                NavigationLink { IssueMarksView(event: event) } label: {
+                    Label {
+                        HStack { Text("Спорные отметки"); Spacer(); Text("\(store.issueMarks.count)").font(.headline).foregroundStyle(store.issueMarks.isEmpty ? .green : .orange) }
+                    } icon: { Image(systemName: store.issueMarks.isEmpty ? "checkmark.shield.fill" : "exclamationmark.triangle.fill").foregroundStyle(store.issueMarks.isEmpty ? .green : .orange) }
+                }
+            }
             Section("Участники") {
                 ForEach(filtered) { participant in
                     NavigationLink { ParticipantDetailView(event: event, participantId: participant.participantId) } label: {
@@ -311,6 +373,73 @@ struct EventOperationsView: View {
             }
         }
         .task { await store.loadResults(event: event) }
+    }
+}
+
+struct IssueMarksView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    let event: OrganizerEvent
+    @State private var selected: OrganizerMark?
+
+    var body: some View {
+        List {
+            if store.issueMarks.isEmpty {
+                Section { Label("Спорных отметок нет", systemImage: "checkmark.circle.fill").foregroundStyle(.green) }
+            } else {
+                Section("Требуют решения") {
+                    ForEach(store.issueMarks) { mark in
+                        Button { selected = mark } label: {
+                            VStack(alignment: .leading, spacing: 7) {
+                                HStack { Text("КП \(mark.cpId)").font(.headline); Spacer(); Text("№\(mark.bibNumber ?? 0)").font(.headline) }
+                                Text(mark.name.isEmpty ? "Участник" : mark.name).foregroundStyle(.primary)
+                                HStack { Text("Расстояние: \(format(mark.distanceToCpM)) м"); Text("Точность: \(format(mark.deviceAccuracyM)) м") }.font(.caption).foregroundStyle(.secondary)
+                                Text(mark.status).font(.caption.bold()).foregroundStyle(.orange)
+                            }.padding(.vertical, 5)
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
+            if !store.errorMessage.isEmpty { Section { Text(store.errorMessage).foregroundStyle(.red) } }
+        }
+        .navigationTitle("Спорные отметки")
+        .refreshable { await store.loadResults(event: event) }
+        .sheet(item: $selected) { mark in MarkDecisionView(event: event, mark: mark) }
+    }
+
+    private func format(_ value: Double?) -> String { value.map { String(format: "%.1f", $0) } ?? "—" }
+}
+
+struct MarkDecisionView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    @Environment(\.dismiss) private var dismiss
+    let event: OrganizerEvent
+    let mark: OrganizerMark
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Отметка") {
+                    LabeledContent("Участник", value: "№\(mark.bibNumber ?? 0) \(mark.name)")
+                    LabeledContent("Контрольный пункт", value: mark.cpId)
+                    LabeledContent("Время", value: mark.timestampDevice ?? "—")
+                    LabeledContent("Тип", value: mark.markType ?? "—")
+                }
+                Section("Проверка GPS") {
+                    LabeledContent("До КП", value: mark.distanceToCpM.map { String(format: "%.1f м", $0) } ?? "—")
+                    LabeledContent("Точность", value: mark.deviceAccuracyM.map { String(format: "%.1f м", $0) } ?? "—")
+                    LabeledContent("Статус", value: mark.status)
+                    Text(mark.flagsJson ?? "[]").font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+                Section {
+                    Button { Task { if await store.acceptMark(mark, event: event) { dismiss() } } } label: { Label("Принять отметку", systemImage: "checkmark.shield.fill") }.disabled(store.isLoading)
+                } footer: { Text("Решение будет сохранено с флагом ADMIN_ACCEPTED. Исходные диагностические флаги останутся в истории.") }
+                if !store.errorMessage.isEmpty { Section { Text(store.errorMessage).foregroundStyle(.red) } }
+            }
+            .navigationTitle("Решение по отметке")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
+            .overlay { if store.isLoading { ProgressView() } }
+        }
     }
 }
 
