@@ -1,4 +1,5 @@
 import SwiftUI
+import MapKit
 
 struct Organizer: Codable {
     let organizerId: String
@@ -93,6 +94,28 @@ struct OrganizerMark: Codable, Identifiable {
     }
 }
 
+struct GPSTrackPoint: Codable, Identifiable {
+    let lat: Double
+    let lon: Double
+    let timestampDevice: String?
+    let accuracyM: Double?
+    var id: String { "\(timestampDevice ?? "")-\(lat)-\(lon)" }
+    var coordinate: CLLocationCoordinate2D { CLLocationCoordinate2D(latitude: lat, longitude: lon) }
+    enum CodingKeys: String, CodingKey { case lat, lon; case timestampDevice = "timestamp_device"; case accuracyM = "accuracy_m" }
+}
+
+struct GPSParticipant: Codable, Identifiable {
+    let participantId: String
+    let bibNumber: Int?
+    let name: String
+    let courseId: String?
+    let color: String?
+    let track: [GPSTrackPoint]
+    var id: String { participantId }
+    var latest: GPSTrackPoint? { track.last }
+    enum CodingKeys: String, CodingKey { case participantId = "participant_id"; case bibNumber = "bib_number"; case name; case courseId = "course_id"; case color, track }
+}
+
 struct LoginResponse: Codable {
     let organizerToken: String
     let organizer: Organizer
@@ -105,6 +128,7 @@ struct ResultsResponse: Codable { let participants: [LiveParticipant] }
 struct StatusResponse: Codable { let participant: LiveParticipant }
 struct IssuesResponse: Codable { let marks: [OrganizerMark] }
 struct MarkResponse: Codable { let mark: OrganizerMark }
+struct GPSResponse: Codable { let participants: [GPSParticipant] }
 struct APIErrorResponse: Codable { let message: String? }
 
 enum OrganizerAPIError: LocalizedError {
@@ -174,6 +198,13 @@ struct OrganizerAPI {
     func acceptMark(token: String, eventId: String, markId: String) async throws {
         let _: MarkResponse = try await request("/api/organizer/mobile/marks/accept", method: "POST", body: ["organizer_token": token, "event_id": eventId, "mark_id": markId])
     }
+
+    func gps(event: OrganizerEvent) async throws -> [GPSParticipant] {
+        let eventId = event.eventId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? event.eventId
+        let token = event.eventToken.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? event.eventToken
+        let response: GPSResponse = try await request("/api/events/\(eventId)/gps/live.json?token=\(token)")
+        return response.participants
+    }
 }
 
 @MainActor
@@ -185,6 +216,7 @@ final class OrganizerStore: ObservableObject {
     @Published var events: [OrganizerEvent] = []
     @Published var participants: [LiveParticipant] = []
     @Published var issueMarks: [OrganizerMark] = []
+    @Published var gpsParticipants: [GPSParticipant] = []
     @Published var isLoading = false
     @Published var errorMessage = ""
 
@@ -216,6 +248,7 @@ final class OrganizerStore: ObservableObject {
             let api = OrganizerAPI(baseURL: serverURL)
             participants = try await api.results(eventId: event.eventId)
             issueMarks = try await api.issues(token: token, eventId: event.eventId)
+            gpsParticipants = try await api.gps(event: event)
         }
         catch { errorMessage = error.localizedDescription }
     }
@@ -247,7 +280,7 @@ final class OrganizerStore: ObservableObject {
     }
 
     func logout() {
-        token = ""; organizer = nil; events = []; participants = []; issueMarks = []
+        token = ""; organizer = nil; events = []; participants = []; issueMarks = []; gpsParticipants = []
         UserDefaults.standard.removeObject(forKey: "organizer.token")
     }
 }
@@ -345,6 +378,11 @@ struct EventOperationsView: View {
                         HStack { Text("Спорные отметки"); Spacer(); Text("\(store.issueMarks.count)").font(.headline).foregroundStyle(store.issueMarks.isEmpty ? .green : .orange) }
                     } icon: { Image(systemName: store.issueMarks.isEmpty ? "checkmark.shield.fill" : "exclamationmark.triangle.fill").foregroundStyle(store.issueMarks.isEmpty ? .green : .orange) }
                 }
+                NavigationLink { OrganizerGPSMapView(event: event) } label: {
+                    Label {
+                        HStack { Text("GPS-карта"); Spacer(); Text("\(store.gpsParticipants.count)").font(.headline).foregroundStyle(.blue) }
+                    } icon: { Image(systemName: "map.fill").foregroundStyle(.blue) }
+                }
             }
             Section("Участники") {
                 ForEach(filtered) { participant in
@@ -373,6 +411,63 @@ struct EventOperationsView: View {
             }
         }
         .task { await store.loadResults(event: event) }
+    }
+}
+
+struct OrganizerGPSMapView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    let event: OrganizerEvent
+    @State private var region = MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 56.01, longitude: 92.85), span: MKCoordinateSpan(latitudeDelta: 0.12, longitudeDelta: 0.12))
+    @State private var selectedId: String?
+
+    private var visible: [GPSParticipant] { store.gpsParticipants.filter { $0.latest != nil } }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Map(coordinateRegion: $region, annotationItems: visible) { participant in
+                MapAnnotation(coordinate: participant.latest!.coordinate) {
+                    Button { selectedId = participant.id } label: {
+                        VStack(spacing: 2) {
+                            Text("№\(participant.bibNumber ?? 0)").font(.caption2.bold()).foregroundStyle(.white).padding(.horizontal, 6).padding(.vertical, 4).background(color(participant.color), in: Capsule())
+                            Image(systemName: "location.circle.fill").font(.title2).foregroundStyle(color(participant.color)).background(Circle().fill(.white))
+                        }
+                    }
+                }
+            }.ignoresSafeArea(edges: .bottom)
+
+            if let selected = visible.first(where: { $0.id == selectedId }) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack { Text("№\(selected.bibNumber ?? 0) \(selected.name)").font(.headline); Spacer(); Button { selectedId = nil } label: { Image(systemName: "xmark.circle.fill") } }
+                    Text("\(selected.courseId ?? "Без дистанции") · точек: \(selected.track.count)").font(.caption).foregroundStyle(.secondary)
+                    if let point = selected.latest { Text("Последняя позиция: \(point.timestampDevice ?? "—") · точность \(point.accuracyM.map { String(format: "%.0f м", $0) } ?? "—")").font(.caption2).foregroundStyle(.secondary) }
+                }.padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18)).padding()
+            } else if visible.isEmpty {
+                Text("GPS-позиции ещё не поступали").font(.callout.bold()).padding().background(.regularMaterial, in: Capsule()).padding()
+            }
+        }
+        .navigationTitle("GPS · \(event.eventName)")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button { fitAll() } label: { Image(systemName: "scope") }
+                Button { Task { await store.loadResults(event: event); fitAll() } } label: { Image(systemName: "arrow.clockwise") }
+            }
+        }
+        .onAppear { fitAll() }
+    }
+
+    private func fitAll() {
+        let points = visible.compactMap(\.latest)
+        guard let first = points.first else { return }
+        let minLat = points.map(\.lat).min() ?? first.lat, maxLat = points.map(\.lat).max() ?? first.lat
+        let minLon = points.map(\.lon).min() ?? first.lon, maxLon = points.map(\.lon).max() ?? first.lon
+        region = MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2), span: MKCoordinateSpan(latitudeDelta: max(0.01, (maxLat - minLat) * 1.4), longitudeDelta: max(0.01, (maxLon - minLon) * 1.4)))
+    }
+
+    private func color(_ hex: String?) -> Color {
+        let clean = (hex ?? "#2563eb").replacingOccurrences(of: "#", with: "")
+        guard let value = Int(clean, radix: 16), clean.count == 6 else { return .blue }
+        return Color(red: Double((value >> 16) & 255) / 255, green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255)
     }
 }
 
