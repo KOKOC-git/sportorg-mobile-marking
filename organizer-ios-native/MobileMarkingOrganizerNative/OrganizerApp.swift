@@ -136,6 +136,34 @@ struct OrganizerControlPoint: Codable, Identifiable {
     }
 }
 
+struct OrganizerCourse: Codable, Identifiable, Hashable {
+    let courseId: String
+    let courseName: String
+    let sessionDate: String?
+    let sessionTime: String?
+    let finishCpId: String?
+    let maxCourseTimeSec: Int?
+    var id: String { courseId }
+    enum CodingKeys: String, CodingKey {
+        case courseId = "course_id"; case courseName = "course_name"
+        case sessionDate = "session_date"; case sessionTime = "session_time"
+        case finishCpId = "finish_cp_id"; case maxCourseTimeSec = "max_course_time_sec"
+    }
+}
+
+struct OrganizerCourseControl: Codable, Identifiable {
+    let courseId: String
+    let sequence: Int
+    let cpId: String
+    let isFinish: Int?
+    let cpName: String?
+    var id: String { "\(courseId)-\(cpId)" }
+    enum CodingKeys: String, CodingKey {
+        case courseId = "course_id"; case sequence; case cpId = "cp_id"
+        case isFinish = "is_finish"; case cpName = "cp_name"
+    }
+}
+
 struct LoginResponse: Codable {
     let organizerToken: String
     let organizer: Organizer
@@ -150,8 +178,15 @@ struct StatusResponse: Codable { let participant: LiveParticipant }
 struct IssuesResponse: Codable { let marks: [OrganizerMark] }
 struct MarkResponse: Codable { let mark: OrganizerMark }
 struct GPSResponse: Codable { let participants: [GPSParticipant] }
-struct EventBundleResponse: Codable { let controlPoints: [OrganizerControlPoint]; enum CodingKeys: String, CodingKey { case controlPoints = "control_points" } }
+struct EventBundleResponse: Codable {
+    let controlPoints: [OrganizerControlPoint]
+    let courses: [OrganizerCourse]
+    let courseControls: [OrganizerCourseControl]
+    enum CodingKeys: String, CodingKey { case controlPoints = "control_points"; case courses; case courseControls = "course_controls" }
+}
 struct ControlPointResponse: Codable { let controlPoint: OrganizerControlPoint; enum CodingKeys: String, CodingKey { case controlPoint = "control_point" } }
+struct CourseResponse: Codable { let course: OrganizerCourse }
+struct CourseControlResponse: Codable { let courseControl: OrganizerCourseControl; enum CodingKeys: String, CodingKey { case courseControl = "course_control" } }
 struct APIErrorResponse: Codable { let message: String? }
 
 enum OrganizerAPIError: LocalizedError {
@@ -248,11 +283,33 @@ struct OrganizerAPI {
         return response.participants
     }
 
-    func controlPoints(event: OrganizerEvent) async throws -> [OrganizerControlPoint] {
+    func eventBundle(event: OrganizerEvent) async throws -> EventBundleResponse {
         let eventId = event.eventId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? event.eventId
         let token = event.eventToken.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? event.eventToken
-        let response: EventBundleResponse = try await request("/api/events/\(eventId)?token=\(token)")
-        return response.controlPoints
+        return try await request("/api/events/\(eventId)?token=\(token)")
+    }
+
+    func saveControlPoint(token: String, eventId: String, cpId: String, name: String, radius: String, order: String, isFinish: Bool) async throws {
+        let _: ControlPointResponse = try await request("/api/organizer/mobile/control-points/save", method: "POST", body: [
+            "organizer_token": token, "event_id": eventId, "cp_id": cpId, "cp_name": name,
+            "radius_m": radius, "order_index": order, "is_finish": isFinish ? "1" : "0"
+        ])
+    }
+
+    func saveCourse(token: String, eventId: String, name: String, date: String, time: String, finishCP: String, maxTimeMinutes: String) async throws {
+        let seconds = String((Int(maxTimeMinutes) ?? 0) * 60)
+        let _: CourseResponse = try await request("/api/organizer/mobile/courses/save", method: "POST", body: [
+            "organizer_token": token, "event_id": eventId, "course_name": name,
+            "session_date": date, "session_time": time, "finish_cp_id": finishCP,
+            "max_course_time_sec": seconds == "0" ? "" : seconds
+        ])
+    }
+
+    func addCourseControl(token: String, eventId: String, courseId: String, cpId: String, isFinish: Bool) async throws {
+        let _: CourseControlResponse = try await request("/api/organizer/mobile/courses/control/add", method: "POST", body: [
+            "organizer_token": token, "event_id": eventId, "course_id": courseId,
+            "cp_id": cpId, "is_finish": isFinish ? "1" : "0"
+        ])
     }
 
     func placeControl(token: String, event: OrganizerEvent, cp: OrganizerControlPoint, location: CLLocation) async throws {
@@ -275,6 +332,8 @@ final class OrganizerStore: ObservableObject {
     @Published var issueMarks: [OrganizerMark] = []
     @Published var gpsParticipants: [GPSParticipant] = []
     @Published var controlPoints: [OrganizerControlPoint] = []
+    @Published var courses: [OrganizerCourse] = []
+    @Published var courseControls: [OrganizerCourseControl] = []
     @Published var isLoading = false
     @Published var errorMessage = ""
 
@@ -325,7 +384,8 @@ final class OrganizerStore: ObservableObject {
             participants = try await api.results(eventId: event.eventId)
             issueMarks = try await api.issues(token: token, eventId: event.eventId)
             gpsParticipants = try await api.gps(event: event)
-            controlPoints = try await api.controlPoints(event: event)
+            let bundle = try await api.eventBundle(event: event)
+            controlPoints = bundle.controlPoints; courses = bundle.courses; courseControls = bundle.courseControls
         }
         catch { errorMessage = error.localizedDescription }
     }
@@ -350,6 +410,30 @@ final class OrganizerStore: ObservableObject {
         } catch { errorMessage = error.localizedDescription; isLoading = false; return false }
     }
 
+    func saveControlPoint(event: OrganizerEvent, cpId: String, name: String, radius: String, order: String, isFinish: Bool) async -> Bool {
+        isLoading = true; errorMessage = ""
+        do {
+            try await OrganizerAPI(baseURL: serverURL).saveControlPoint(token: token, eventId: event.eventId, cpId: cpId, name: name, radius: radius, order: order, isFinish: isFinish)
+            await loadResults(event: event); isLoading = false; return true
+        } catch { errorMessage = error.localizedDescription; isLoading = false; return false }
+    }
+
+    func saveCourse(event: OrganizerEvent, name: String, date: String, time: String, finishCP: String, maxTimeMinutes: String) async -> Bool {
+        isLoading = true; errorMessage = ""
+        do {
+            try await OrganizerAPI(baseURL: serverURL).saveCourse(token: token, eventId: event.eventId, name: name, date: date, time: time, finishCP: finishCP, maxTimeMinutes: maxTimeMinutes)
+            await loadResults(event: event); isLoading = false; return true
+        } catch { errorMessage = error.localizedDescription; isLoading = false; return false }
+    }
+
+    func addCourseControl(event: OrganizerEvent, course: OrganizerCourse, cp: OrganizerControlPoint, isFinish: Bool) async -> Bool {
+        isLoading = true; errorMessage = ""
+        do {
+            try await OrganizerAPI(baseURL: serverURL).addCourseControl(token: token, eventId: event.eventId, courseId: course.courseId, cpId: cp.cpId, isFinish: isFinish)
+            await loadResults(event: event); isLoading = false; return true
+        } catch { errorMessage = error.localizedDescription; isLoading = false; return false }
+    }
+
     func setStatus(_ status: String, participant: LiveParticipant, event: OrganizerEvent) async -> Bool {
         isLoading = true; errorMessage = ""
         do {
@@ -365,7 +449,7 @@ final class OrganizerStore: ObservableObject {
     }
 
     func logout() {
-        token = ""; organizer = nil; events = []; participants = []; issueMarks = []; gpsParticipants = []; controlPoints = []
+        token = ""; organizer = nil; events = []; participants = []; issueMarks = []; gpsParticipants = []; controlPoints = []; courses = []; courseControls = []
         UserDefaults.standard.removeObject(forKey: "organizer.token")
     }
 }
@@ -558,6 +642,11 @@ struct EventOperationsView: View {
                         HStack { Text("Контрольные пункты"); Spacer(); Text("\(store.controlPoints.filter(\.isPlaced).count)/\(store.controlPoints.count)").font(.headline) }
                     } icon: { Image(systemName: "mappin.and.ellipse").foregroundStyle(store.controlPoints.allSatisfy(\.isPlaced) ? .green : .orange) }
                 }
+                NavigationLink { CoursesView(event: event) } label: {
+                    Label {
+                        HStack { Text("Дистанции"); Spacer(); Text("\(store.courses.count)").font(.headline).foregroundStyle(.blue) }
+                    } icon: { Image(systemName: "point.topleft.down.to.point.bottomright.curvepath").foregroundStyle(.blue) }
+                }
             }
             Section("Участники") {
                 ForEach(filtered) { participant in
@@ -593,6 +682,7 @@ struct ControlPointsView: View {
     @EnvironmentObject private var store: OrganizerStore
     let event: OrganizerEvent
     @State private var search = ""
+    @State private var showingCreate = false
     private var filtered: [OrganizerControlPoint] { search.isEmpty ? store.controlPoints : store.controlPoints.filter { ($0.cpId + " " + ($0.cpName ?? "")).localizedCaseInsensitiveContains(search) } }
 
     var body: some View {
@@ -625,6 +715,179 @@ struct ControlPointsView: View {
         .navigationTitle("Контрольные пункты")
         .searchable(text: $search, prompt: "Номер или название КП")
         .refreshable { await store.loadResults(event: event) }
+        .toolbar { Button { showingCreate = true } label: { Image(systemName: "plus") }.accessibilityLabel("Добавить КП") }
+        .sheet(isPresented: $showingCreate) { CreateControlPointView(event: event) }
+    }
+}
+
+struct CreateControlPointView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    @Environment(\.dismiss) private var dismiss
+    let event: OrganizerEvent
+    @State private var cpId = ""
+    @State private var name = ""
+    @State private var radius = "35"
+    @State private var order = ""
+    @State private var isFinish = false
+    private var valid: Bool { !cpId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (Double(radius) ?? 0) > 0 }
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Контрольный пункт") {
+                    TextField("Номер или код, например 31", text: $cpId).textInputAutocapitalization(.characters)
+                    TextField("Название", text: $name)
+                    TextField("Радиус отметки, м", text: $radius).keyboardType(.decimalPad)
+                    TextField("Порядок в общем списке", text: $order).keyboardType(.numberPad)
+                    Toggle("Это финиш", isOn: $isFinish)
+                }
+                Section { Text("После создания откройте КП и запишите его координаты с GPS iPhone.").font(.footnote).foregroundStyle(.secondary) }
+                if !store.errorMessage.isEmpty { Section { Text(store.errorMessage).foregroundStyle(.red) } }
+            }
+            .navigationTitle("Новый КП").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Добавить") { Task {
+                    let ok = await store.saveControlPoint(event: event, cpId: cpId.trimmingCharacters(in: .whitespacesAndNewlines), name: name.trimmingCharacters(in: .whitespacesAndNewlines), radius: radius, order: order, isFinish: isFinish)
+                    if ok { dismiss() }
+                } }.disabled(!valid || store.isLoading) }
+            }
+        }
+    }
+}
+
+struct CoursesView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    let event: OrganizerEvent
+    @State private var showingCreate = false
+    var body: some View {
+        List {
+            if store.courses.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "figure.run").font(.largeTitle).foregroundStyle(.secondary)
+                    Text("Нет дистанций").font(.headline)
+                    Text("Создайте дистанцию и добавьте в неё контрольные пункты.").font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }.frame(maxWidth: .infinity).padding(.vertical, 30)
+            }
+            ForEach(store.courses) { course in
+                NavigationLink { CourseDetailView(event: event, courseId: course.courseId) } label: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack { Text(course.courseName).font(.headline); Spacer(); Text("\(store.courseControls.filter { $0.courseId == course.courseId }.count) КП").font(.caption.bold()).foregroundStyle(.blue) }
+                        HStack {
+                            if let date = course.sessionDate, !date.isEmpty { Label(date, systemImage: "calendar") }
+                            if let time = course.sessionTime, !time.isEmpty { Label(time, systemImage: "clock") }
+                            if let finish = course.finishCpId, !finish.isEmpty { Label("Финиш \(finish)", systemImage: "flag.checkered") }
+                        }.font(.caption).foregroundStyle(.secondary)
+                    }.padding(.vertical, 5)
+                }
+            }
+        }
+        .navigationTitle("Дистанции")
+        .toolbar { Button { showingCreate = true } label: { Image(systemName: "plus") }.accessibilityLabel("Создать дистанцию") }
+        .sheet(isPresented: $showingCreate) { CreateCourseView(event: event) }
+        .refreshable { await store.loadResults(event: event) }
+    }
+}
+
+struct CreateCourseView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    @Environment(\.dismiss) private var dismiss
+    let event: OrganizerEvent
+    @State private var name = ""
+    @State private var date = ""
+    @State private var time = ""
+    @State private var finishCP = ""
+    @State private var maxMinutes = "120"
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Дистанция") {
+                    TextField("Название, например М14", text: $name)
+                    TextField("Дата YYYY-MM-DD", text: $date).keyboardType(.numbersAndPunctuation)
+                    TextField("Время старта HH:MM", text: $time).keyboardType(.numbersAndPunctuation)
+                    TextField("Контрольное время, минут", text: $maxMinutes).keyboardType(.numberPad)
+                    Picker("Финишный КП", selection: $finishCP) {
+                        Text("Назначить позже").tag("")
+                        ForEach(store.controlPoints) { Text("КП \($0.cpId) · \($0.cpName ?? "")").tag($0.cpId) }
+                    }
+                }
+                if store.controlPoints.isEmpty { Section { Text("Сначала можно создать дистанцию, затем добавить КП и назначить их в нужном порядке.").font(.footnote).foregroundStyle(.secondary) } }
+                if !store.errorMessage.isEmpty { Section { Text(store.errorMessage).foregroundStyle(.red) } }
+            }
+            .navigationTitle("Новая дистанция").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Создать") { Task {
+                    let ok = await store.saveCourse(event: event, name: name.trimmingCharacters(in: .whitespacesAndNewlines), date: date, time: time, finishCP: finishCP, maxTimeMinutes: maxMinutes)
+                    if ok { dismiss() }
+                } }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isLoading) }
+            }
+        }
+    }
+}
+
+struct CourseDetailView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    let event: OrganizerEvent
+    let courseId: String
+    @State private var showingAdd = false
+    private var course: OrganizerCourse? { store.courses.first { $0.courseId == courseId } }
+    private var controls: [OrganizerCourseControl] { store.courseControls.filter { $0.courseId == courseId }.sorted { $0.sequence < $1.sequence } }
+    var body: some View {
+        List {
+            if let course {
+                Section("Параметры") {
+                    LabeledContent("Код", value: course.courseId)
+                    if let seconds = course.maxCourseTimeSec { LabeledContent("Контрольное время", value: "\(seconds / 60) мин") }
+                    LabeledContent("Финиш", value: course.finishCpId?.isEmpty == false ? course.finishCpId! : "Не назначен")
+                }
+                Section("Порядок прохождения") {
+                    if controls.isEmpty { Text("КП ещё не добавлены").foregroundStyle(.secondary) }
+                    ForEach(controls) { control in
+                        HStack {
+                            Text("\(control.sequence)").font(.caption.bold()).frame(width: 28).padding(6).background(.blue.opacity(0.12), in: Circle())
+                            VStack(alignment: .leading) { Text("КП \(control.cpId)").font(.headline); if let name = store.controlPoints.first(where: { $0.cpId == control.cpId })?.cpName, !name.isEmpty { Text(name).font(.caption).foregroundStyle(.secondary) } }
+                            Spacer(); if control.isFinish == 1 { Image(systemName: "flag.checkered").foregroundStyle(.green) }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle(course?.courseName ?? "Дистанция")
+        .toolbar { Button { showingAdd = true } label: { Label("Добавить КП", systemImage: "plus") } }
+        .sheet(isPresented: $showingAdd) { if let course { AddCourseControlView(event: event, course: course) } }
+    }
+}
+
+struct AddCourseControlView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    @Environment(\.dismiss) private var dismiss
+    let event: OrganizerEvent
+    let course: OrganizerCourse
+    @State private var selectedCP = ""
+    @State private var isFinish = false
+    private var available: [OrganizerControlPoint] { store.controlPoints.filter { cp in !store.courseControls.contains { $0.courseId == course.courseId && $0.cpId == cp.cpId } } }
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Следующий КП") {
+                    Picker("Контрольный пункт", selection: $selectedCP) {
+                        Text("Выберите КП").tag("")
+                        ForEach(available) { Text("КП \($0.cpId) · \($0.cpName ?? "")").tag($0.cpId) }
+                    }
+                    Toggle("Завершает дистанцию", isOn: $isFinish)
+                }
+                if available.isEmpty { Section { Text("Все созданные КП уже входят в эту дистанцию.").foregroundStyle(.secondary) } }
+                if !store.errorMessage.isEmpty { Section { Text(store.errorMessage).foregroundStyle(.red) } }
+            }
+            .navigationTitle("Добавить КП").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Добавить") { if let cp = available.first(where: { $0.cpId == selectedCP }) { Task {
+                    let ok = await store.addCourseControl(event: event, course: course, cp: cp, isFinish: isFinish)
+                    if ok { dismiss() }
+                } } }.disabled(selectedCP.isEmpty || store.isLoading) }
+            }
+        }
     }
 }
 

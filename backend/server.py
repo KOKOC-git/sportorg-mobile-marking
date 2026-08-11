@@ -1455,6 +1455,14 @@ class Handler(BaseHTTPRequestHandler):
         )
         return row_to_dict(db.execute("SELECT * FROM control_points WHERE event_id=? AND cp_id=?", (event_id, cp_id)).fetchone())
 
+    def organizer_mobile_owned_event(self, db: sqlite3.Connection, org: Dict[str, Any], event_id: str) -> Dict[str, Any]:
+        event = get_event(db, event_id)
+        if not event:
+            raise HttpError(404, "EVENT_NOT_FOUND", "Событие не найдено")
+        if not self.event_belongs_to_organizer(event, org):
+            raise HttpError(403, "FORBIDDEN", "Нет доступа к событию")
+        return event
+
     def organizer_mobile_timing_links(self, db: sqlite3.Connection, event: Dict[str, Any]) -> List[Dict[str, Any]]:
         event_id = event["event_id"]
         rows = rows_to_dicts(db.execute("SELECT * FROM event_stages WHERE event_id=? AND is_active=1 ORDER BY sequence,stage_code", (event_id,)).fetchall())
@@ -2616,6 +2624,30 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": True, "control_point": cp})
                     return
 
+                if path == "/api/organizer/mobile/control-points/save":
+                    token = str(data.get("organizer_token") or self.token(query, data) or "")
+                    org = self.require_mobile_organizer(db, token)
+                    event = self.organizer_mobile_owned_event(db, org, str(data.get("event_id") or ""))
+                    cp, payloads = self.upsert_control_point(db, event, data)
+                    self.send_json({"ok": True, "control_point": cp, **payloads})
+                    return
+
+                if path == "/api/organizer/mobile/courses/save":
+                    token = str(data.get("organizer_token") or self.token(query, data) or "")
+                    org = self.require_mobile_organizer(db, token)
+                    event = self.organizer_mobile_owned_event(db, org, str(data.get("event_id") or ""))
+                    course = self.upsert_course(db, event, data)
+                    self.send_json({"ok": True, "course": course, **get_course_bundle(db, event["event_id"], course["course_id"])})
+                    return
+
+                if path == "/api/organizer/mobile/courses/control/add":
+                    token = str(data.get("organizer_token") or self.token(query, data) or "")
+                    org = self.require_mobile_organizer(db, token)
+                    event = self.organizer_mobile_owned_event(db, org, str(data.get("event_id") or ""))
+                    control = self.add_course_control(db, event, data)
+                    self.send_json({"ok": True, "course_control": control, **get_course_bundle(db, event["event_id"], str(data.get("course_id") or ""))})
+                    return
+
                 if path == "/api/events":
                     raise HttpError(
                         401,
@@ -2854,11 +2886,13 @@ class Handler(BaseHTTPRequestHandler):
             INSERT INTO control_points(event_id,cp_id,cp_name,lat,lon,radius_m,order_index,is_finish,min_time_from_previous_sec,placement_accuracy_m,placed_at,placed_by_device,placement_source,created_at)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(event_id,cp_id) DO UPDATE SET
-              cp_name=excluded.cp_name, lat=excluded.lat, lon=excluded.lon, radius_m=excluded.radius_m,
+              cp_name=excluded.cp_name, lat=COALESCE(excluded.lat,control_points.lat), lon=COALESCE(excluded.lon,control_points.lon), radius_m=excluded.radius_m,
               order_index=excluded.order_index, is_finish=excluded.is_finish,
               min_time_from_previous_sec=excluded.min_time_from_previous_sec,
-              placement_accuracy_m=excluded.placement_accuracy_m, placed_at=excluded.placed_at,
-              placed_by_device=excluded.placed_by_device, placement_source=excluded.placement_source
+              placement_accuracy_m=COALESCE(excluded.placement_accuracy_m,control_points.placement_accuracy_m),
+              placed_at=CASE WHEN excluded.lat IS NOT NULL AND excluded.lon IS NOT NULL THEN excluded.placed_at ELSE control_points.placed_at END,
+              placed_by_device=CASE WHEN excluded.lat IS NOT NULL AND excluded.lon IS NOT NULL THEN excluded.placed_by_device ELSE control_points.placed_by_device END,
+              placement_source=CASE WHEN excluded.lat IS NOT NULL AND excluded.lon IS NOT NULL THEN excluded.placement_source ELSE control_points.placement_source END
             """,
             (
                 event_id,
