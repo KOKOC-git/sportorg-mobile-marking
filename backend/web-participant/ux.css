@@ -1,0 +1,35 @@
+button {
+  transition: transform .15s ease, box-shadow .15s ease;
+}
+button:active { transform: scale(.985); }
+button.primary {
+  background: linear-gradient(135deg, #1769e0, #0d47a1);
+  box-shadow: 0 10px 22px rgba(23,105,224,.22);
+}
+.brand-card {
+  background: radial-gradient(circle at 95% 5%, rgba(255,255,255,.18), transparent 28%), linear-gradient(135deg,#17355f,#1769e0);
+  padding: clamp(22px,5vw,38px);
+}
+.hero-action { width:100%; font-size:18px; margin-top:10px; }
+.step-pill {
+  display:inline-flex; width:max-content; padding:6px 10px; border-radius:999px;
+  background:#eaf2ff; color:#0d47a1; font-size:12px; font-weight:850;
+  text-transform:uppercase; letter-spacing:.05em;
+}
+.step-pill.success { background:#e8f5e9; color:#218739; }
+.technical-connect summary { cursor:pointer; font-weight:800; color:#0d47a1; padding:4px 0; }
+.technical-connect[open] summary { margin-bottom:16px; }
+.technical-connect label + label { margin-top:12px; }
+.technical-connect button { margin-top:14px; width:100%; }
+.status-card { display:flex; flex-direction:column; }
+.status-card button { margin-top:auto; }
+.scan-action { font-size:20px; }
+@media (max-width:720px) {
+  .pwa-topnav { align-items:center; flex-direction:row; }
+  .pwa-nav { display:flex; width:auto; }
+  .pwa-nav a { text-align:center; padding:8px; font-size:12px; }
+  .pwa-brand { font-size:14px; }
+  .app-shell { padding-top:12px; }
+  .screen { gap:12px; }
+}
+@media (max-width:390px) { .pwa-nav a:last-child { display:none; } }

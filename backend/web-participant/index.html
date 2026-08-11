@@ -10,43 +10,44 @@
   <title>Мобильная отметка Web</title>
   <link rel="manifest" href="/participant/manifest.webmanifest">
   <link rel="stylesheet" href="/participant/styles.css">
+  <link rel="stylesheet" href="/participant/ux.css">
   <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
   <script defer src="/participant/app.js"></script>
 </head>
 <body>
   <header class="pwa-topnav">
-    <a class="pwa-brand" href="/">Мобильная отметка Mobile</a>
+    <a class="pwa-brand" href="/">Мобильная отметка</a>
     <nav class="pwa-nav">
-      <a href="/">Мероприятия</a>
-      <a href="/participant">PWA</a>
-      <a href="/login">Организаторам</a>
+      <a href="/">Все старты</a>
+      <a href="/login">Организатору</a>
     </nav>
   </header>
   <main id="app" class="app-shell">
     <section class="screen active" id="screen-connect">
       <div class="brand-card">
-        <div class="eyebrow">Мобильная отметка Web</div>
-        <h1>Подключение к соревнованию</h1>
-        <p>Для iPhone через Safari: QR-отметка, GPS-трек, offline-first сохранение и синхронизация с сервером.</p>
-        <button class="primary" data-action="scan-event">Сканировать QR соревнования</button>
+        <div class="eyebrow">Участнику</div>
+        <h1>Подключитесь к старту</h1>
+        <p>Отсканируйте QR организатора. Отметки сохранятся на телефоне даже при временной потере связи.</p>
+        <button class="primary hero-action" data-action="scan-event">Сканировать QR старта</button>
       </div>
-      <div class="card">
-        <h2>Ручное подключение</h2>
+      <details class="card technical-connect">
+        <summary>Не получается сканировать QR?</summary>
+        <p class="muted small">Введите данные подключения, которые выдал организатор.</p>
         <label>Адрес сервера<input id="manual-server" value="https://24virtual-tour.ru" autocomplete="off"></label>
-        <label>event_id<input id="manual-event" autocomplete="off"></label>
-        <label>event_token<input id="manual-token" autocomplete="off"></label>
-        <button data-action="manual-connect">Сохранить подключение</button>
-      </div>
+        <label>Код мероприятия<input id="manual-event" autocomplete="off"></label>
+        <label>Код доступа<input id="manual-token" autocomplete="off"></label>
+        <button data-action="manual-connect">Подключиться вручную</button>
+      </details>
     </section>
 
     <section class="screen" id="screen-register">
       <div class="card head-card">
-        <div class="eyebrow">Регистрация</div>
+        <div class="step-pill">Шаг 2 из 3</div>
         <h1 id="reg-event-title">Соревнование</h1>
-        <p>Введите нагрудный номер, если участник уже внесён в базу.</p>
+        <p>Введите номер с нагрудника. Мы найдём вашу заявку и дистанцию.</p>
         <label>Нагрудный номер<input id="bib-input" inputmode="numeric" autocomplete="off"></label>
         <button class="primary" data-action="find-bib">Найти участника</button>
-        <button data-action="show-self-register">Саморегистрация</button>
+        <button data-action="show-self-register">Меня нет в списке</button>
         <button class="ghost danger" data-action="reset-all">Сменить соревнование</button>
       </div>
       <div class="card hidden" id="self-register-card">
@@ -63,16 +64,16 @@
 
     <section class="screen" id="screen-home">
       <div class="card head-card">
-        <div class="eyebrow">Профиль участника</div>
+        <div class="step-pill success">Готово к старту</div>
         <h1 id="home-event-title">Соревнование</h1>
         <div class="participant-line"><span id="home-bib">№ —</span><strong id="home-name">—</strong></div>
         <p id="home-course" class="muted">Дистанция: —</p>
         <p id="home-start" class="muted">Режим старта: —</p>
-        <button class="primary" data-action="start-course">Стартовать / перейти к отметке</button>
+        <button class="primary hero-action" data-action="start-course">Перейти к старту</button>
       </div>
       <div class="grid2">
-        <div class="card"><h2>Синхронизация</h2><p id="home-sync-info">—</p><button data-action="sync-all">Синхронизировать</button></div>
-        <div class="card"><h2>Журнал</h2><p>Локальные отметки и GPS-точки сохраняются в Safari.</p><button data-action="show-journal">Открыть журнал</button></div>
+        <div class="card status-card"><h2>Данные на телефоне</h2><p id="home-sync-info">—</p><button data-action="sync-all">Отправить на сервер</button></div>
+        <div class="card status-card"><h2>Мои отметки</h2><p>Проверьте сохранённые КП и GPS-точки.</p><button data-action="show-journal">Посмотреть журнал</button></div>
       </div>
       <button class="ghost danger" data-action="reset-all">Сменить соревнование</button>
     </section>
@@ -83,15 +84,15 @@
         <h1 id="mark-time">00:00:00</h1>
         <p id="mark-person" class="muted">—</p>
         <p id="last-mark" class="last-mark">Последняя отметка: —</p>
-        <button class="primary big" data-action="scan-cp">Сканировать QR КП</button>
-        <button data-action="sync-all">Синхронизировать</button>
+        <button class="primary big scan-action" data-action="scan-cp">Отметиться на КП</button>
+        <button data-action="sync-all">Отправить данные</button>
         <button data-action="show-journal">Журнал отметок</button>
       </div>
       <div class="card">
-        <h2>GPS-трек</h2>
+        <h2>Запись маршрута</h2>
         <p id="gps-status">GPS не запущен</p>
-        <button data-action="restart-gps">Перезапустить GPS</button>
-        <p class="muted small">В web-версии GPS пишется надёжнее, пока Safari открыт и экран не заблокирован.</p>
+        <button data-action="restart-gps">Перезапустить геолокацию</button>
+        <p class="muted small">Не блокируйте экран надолго: браузер может приостановить запись маршрута.</p>
       </div>
     </section>
 

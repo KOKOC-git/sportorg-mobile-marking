@@ -22,8 +22,14 @@ backend/run_server_windows.bat
 
 ```bash
 cd backend
+export MOBILE_MARKING_ADMIN_EMAIL=admin@example.com
+export MOBILE_MARKING_ADMIN_PASSWORD='use-a-strong-password-here'
 python server.py --host 0.0.0.0 --port 8080 --open
 ```
+
+На Windows задайте те же переменные через `set` перед запуском. На пустой базе
+сервер намеренно не запускается без явно заданных учётных данных администратора;
+пароль должен содержать не менее 12 символов.
 
 Откроется панель секретариата:
 

@@ -706,13 +706,19 @@ public class MainActivity extends Activity {
 
         btn("Создать / обновить на сервере", v -> {
             try {
+                String organizerToken = prefs.getString("organizer_token", "");
+                if (organizerToken.isEmpty()) {
+                    toast("Сначала войдите как организатор");
+                    return;
+                }
                 JSONObject data = new JSONObject();
                 data.put("event_name", eventName.getText().toString().trim());
                 if (!eventId.getText().toString().trim().isEmpty()) data.put("event_id", eventId.getText().toString().trim());
                 data.put("server_url", cleanUrl(server.getText().toString().trim()));
                 data.put("start_mode", "SELF_START");
                 data.put("finish_cp_id", finish.getText().toString().trim().isEmpty() ? "FINISH" : finish.getText().toString().trim());
-                postJson(cleanUrl(server.getText().toString()) + "/api/events", data, obj -> runOnUiThread(() -> {
+                data.put("organizer_token", organizerToken);
+                postJson(cleanUrl(server.getText().toString()) + "/api/organizer/mobile/events/create", data, obj -> runOnUiThread(() -> {
                     try {
                         JSONObject e = obj.getJSONObject("event");
                         JSONObject qr = obj.getJSONObject("event_qr");

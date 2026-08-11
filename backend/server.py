@@ -235,6 +235,18 @@ def json_dumps(data: Any) -> bytes:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def json_for_script(data: Any) -> str:
+    """Serialize JSON for an inline script without allowing a </script> breakout."""
+    return (
+        json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def password_hash(password: str, salt: str = "") -> str:
     if not salt:
         salt = secrets.token_hex(16)
@@ -513,6 +525,7 @@ def init_db() -> None:
                 organizer_id TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
+                csrf_token TEXT NOT NULL,
                 user_agent TEXT DEFAULT '',
                 FOREIGN KEY(organizer_id) REFERENCES organizers(organizer_id) ON DELETE CASCADE
             );
@@ -545,6 +558,7 @@ def init_db() -> None:
                 representative_id TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
+                csrf_token TEXT NOT NULL,
                 user_agent TEXT DEFAULT '',
                 FOREIGN KEY(representative_id) REFERENCES team_representatives(representative_id) ON DELETE CASCADE
             );
@@ -674,11 +688,30 @@ def init_db() -> None:
         for row in db.execute("SELECT stage_id FROM event_stages WHERE COALESCE(judge_token,'')=''").fetchall():
             db.execute("UPDATE event_stages SET judge_token=? WHERE stage_id=?", (new_id("judge"), row["stage_id"]))
 
-        # Create first confirmed admin organizer from environment variables.
+        for table in ("organizer_sessions", "team_rep_sessions"):
+            session_cols = {r[1] for r in db.execute(f"PRAGMA table_info({table})").fetchall()}
+            if "csrf_token" not in session_cols:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN csrf_token TEXT DEFAULT ''")
+            for row in db.execute(f"SELECT session_id FROM {table} WHERE COALESCE(csrf_token,'')='' ").fetchall():
+                db.execute(
+                    f"UPDATE {table} SET csrf_token=? WHERE session_id=?",
+                    (secrets.token_urlsafe(32), row["session_id"]),
+                )
+
+        # Create the first confirmed administrator only from explicit credentials.
+        # A predictable fallback account is equivalent to a public backdoor when the
+        # server is accidentally exposed outside a trusted LAN.
         org_count = db.execute("SELECT COUNT(*) AS c FROM organizers").fetchone()["c"]
         if not org_count:
-            email = os.environ.get("MOBILE_MARKING_ADMIN_EMAIL", "admin@local")
-            password = os.environ.get("MOBILE_MARKING_ADMIN_PASSWORD", "admin12345")
+            email = os.environ.get("MOBILE_MARKING_ADMIN_EMAIL", "").strip()
+            password = os.environ.get("MOBILE_MARKING_ADMIN_PASSWORD", "")
+            if not email or not password:
+                raise RuntimeError(
+                    "Empty database requires MOBILE_MARKING_ADMIN_EMAIL and "
+                    "MOBILE_MARKING_ADMIN_PASSWORD"
+                )
+            if len(password) < 12:
+                raise RuntimeError("MOBILE_MARKING_ADMIN_PASSWORD must contain at least 12 characters")
             db.execute(
                 """
                 INSERT INTO organizers(organizer_id,email,password_hash,display_name,organization,is_confirmed,is_admin,created_at,confirmed_at)
@@ -1095,6 +1128,15 @@ class Handler(BaseHTTPRequestHandler):
     def send_text(self, text: str, status: int = 200, content_type: str = "text/plain; charset=utf-8") -> None:
         if "text/html" in content_type:
             text = self.strip_accidental_visible_css(text)
+            csrf_token = self.request_csrf_token()
+            if csrf_token:
+                hidden = f"<input type='hidden' name='csrf_token' value='{esc(csrf_token)}'>"
+                text = re.sub(
+                    r"(<form\b(?=[^>]*\bmethod\s*=\s*(['\"])post\2)[^>]*>)",
+                    lambda match: match.group(1) + hidden,
+                    text,
+                    flags=re.I,
+                )
         body = text.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -1146,6 +1188,7 @@ class Handler(BaseHTTPRequestHandler):
             "/participant/index.html": ("index.html", "text/html; charset=utf-8"),
             "/participant/app.js": ("app.js", "application/javascript; charset=utf-8"),
             "/participant/styles.css": ("styles.css", "text/css; charset=utf-8"),
+            "/participant/ux.css": ("ux.css", "text/css; charset=utf-8"),
             "/participant/sw.js": ("sw.js", "application/javascript; charset=utf-8"),
             "/participant/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
         }
@@ -1197,6 +1240,37 @@ class Handler(BaseHTTPRequestHandler):
             if k == name:
                 return urllib.parse.unquote(v)
         return ""
+
+    def request_csrf_token(self) -> str:
+        candidates = (
+            ("mm_session", "organizer_sessions"),
+            ("mm_team_session", "team_rep_sessions"),
+        )
+        with connect() as db:
+            for cookie_name, table in candidates:
+                session_id = self.cookie_value(cookie_name)
+                if not session_id:
+                    continue
+                row = db.execute(
+                    f"SELECT csrf_token FROM {table} WHERE session_id=? AND expires_at>?",
+                    (session_id, utc_now()),
+                ).fetchone()
+                if row:
+                    return str(row["csrf_token"] or "")
+        return ""
+
+    def require_csrf(self, db: sqlite3.Connection, form: Dict[str, str], team: bool = False) -> None:
+        cookie_name = "mm_team_session" if team else "mm_session"
+        table = "team_rep_sessions" if team else "organizer_sessions"
+        session_id = self.cookie_value(cookie_name)
+        provided = str(form.get("csrf_token") or "")
+        row = db.execute(
+            f"SELECT csrf_token FROM {table} WHERE session_id=? AND expires_at>?",
+            (session_id, utc_now()),
+        ).fetchone()
+        expected = str(row["csrf_token"] or "") if row else ""
+        if not expected or not provided or not secrets.compare_digest(provided, expected):
+            raise HttpError(403, "BAD_CSRF_TOKEN", "Форма устарела или отправлена с другого сайта")
 
     def current_organizer(self, db: sqlite3.Connection) -> Optional[Dict[str, Any]]:
         sid = self.cookie_value("mm_session")
@@ -1558,7 +1632,7 @@ class Handler(BaseHTTPRequestHandler):
         entries = rows_to_dicts(db.execute("SELECT te.*, e.event_name FROM team_entries te JOIN events e ON e.event_id=te.event_id WHERE te.representative_id=? ORDER BY te.created_at DESC LIMIT 100", (rep["representative_id"],)).fetchall())
         event_rows = ''.join([f"<tr><td><a href='/team/event/{urllib.parse.quote(e['event_id'])}'>{esc(e['event_name'])}</a></td><td>{esc(e.get('start_date') or '—')}</td><td>{esc(e.get('location') or '—')}</td><td>{esc(e.get('event_type') or '')}</td><td><a class='button' href='/team/event/{urllib.parse.quote(e['event_id'])}'>Подать заявку</a></td></tr>" for e in events])
         entry_rows = ''.join([f"<tr><td>{esc(e['event_name'])}</td><td>№ {e.get('bib_number') or '—'}</td><td>{esc(e['last_name'])} {esc(e['first_name'])}</td><td>{esc(e.get('group_name') or '')}</td><td>{esc(e.get('status') or '')}</td></tr>" for e in entries]) or "<tr><td colspan='5' class='muted'>Заявок пока нет</td></tr>"
-        html_doc = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Кабинет представителя</title>{self.site_css()}</head><body><main class='site'><header class='topbar'><a class='brand' href='/'>Мобильная отметка</a><nav class='nav'><a class='button' href='/'>Все мероприятия</a><a class='button' href='/team/logout'>Выйти</a></nav></header><section class='panel'><h1>Кабинет представителя</h1><p><strong>{esc(rep.get('full_name'))}</strong><br><span class='muted'>{esc(rep.get('team_name'))} · {esc(rep.get('email'))}</span></p></section><section class='panel'><h2>Мероприятия для подачи заявки</h2><div class='table-wrap'><table><thead><tr><th>Мероприятие</th><th>Дата</th><th>Место</th><th>Тип</th><th></th></tr></thead><tbody>{event_rows}</tbody></table></div></section><section class='panel'><h2>Мои заявки</h2><div class='table-wrap'><table><thead><tr><th>Мероприятие</th><th>Номер</th><th>Участник</th><th>Группа</th><th>Статус</th></tr></thead><tbody>{entry_rows}</tbody></table></div></section></main></body></html>"""
+        html_doc = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Кабинет команды</title>{self.site_css()}<style>.team-welcome{{display:flex;justify-content:space-between;align-items:flex-start;gap:18px;background:linear-gradient(135deg,#17355f,#2563eb);color:#fff}}.team-welcome .muted{{color:#dbeafe}}.team-counts{{display:flex;gap:10px;flex-wrap:wrap}}.team-count{{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.2);border-radius:14px;padding:10px 14px}}.team-count b{{display:block;font-size:24px}}@media(max-width:700px){{.team-welcome{{display:block}}.team-counts{{margin-top:14px}}}}</style></head><body><main class='site'><header class='topbar'><a class='brand' href='/'>Мобильная отметка</a><nav class='nav'><a class='button' href='/'>Найти мероприятие</a><a class='button' href='/team/logout'>Выйти</a></nav></header><section class='panel team-welcome'><div><div class='eyebrow'>Представителю команды</div><h1>Заявки команды</h1><p><strong>{esc(rep.get('team_name') or rep.get('full_name'))}</strong><br><span class='muted'>{esc(rep.get('full_name'))} · {esc(rep.get('email'))}</span></p></div><div class='team-counts'><div class='team-count'><b>{len(entries)}</b><span>подано заявок</span></div><div class='team-count'><b>{len(events)}</b><span>доступно стартов</span></div></div></section><section class='panel'><div class='panel-head'><h2>Подать новую заявку</h2><span class='muted'>Выберите мероприятие и добавьте участников</span></div><div class='table-wrap'><table><thead><tr><th>Мероприятие</th><th>Дата</th><th>Место</th><th>Тип</th><th></th></tr></thead><tbody>{event_rows}</tbody></table></div></section><section class='panel'><div class='panel-head'><h2>Уже поданные заявки</h2><span class='muted'>Статус и присвоенные номера</span></div><div class='table-wrap'><table><thead><tr><th>Мероприятие</th><th>Номер</th><th>Участник</th><th>Группа</th><th>Статус</th></tr></thead><tbody>{entry_rows}</tbody></table></div></section></main></body></html>"""
         self.send_text(html_doc, 200, "text/html; charset=utf-8")
 
     def team_event_entry_page(self, db: sqlite3.Connection, event_id: str, rep: Dict[str, Any], query: Dict[str, List[str]]) -> None:
@@ -1707,8 +1781,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             sid = secrets.token_urlsafe(32)
             db.execute(
-                "INSERT INTO organizer_sessions(session_id,organizer_id,created_at,expires_at,user_agent) VALUES(?,?,?,?,?)",
-                (sid, org["organizer_id"], utc_now(), session_expiry(), self.headers.get("User-Agent", "")),
+                "INSERT INTO organizer_sessions(session_id,organizer_id,created_at,expires_at,csrf_token,user_agent) VALUES(?,?,?,?,?,?)",
+                (sid, org["organizer_id"], utc_now(), session_expiry(), secrets.token_urlsafe(32), self.headers.get("User-Agent", "")),
             )
             self.set_session_cookie_and_redirect(sid, "/admin")
             return
@@ -1732,8 +1806,8 @@ class Handler(BaseHTTPRequestHandler):
 
         sid = secrets.token_urlsafe(32)
         db.execute(
-            "INSERT INTO team_rep_sessions(session_id,representative_id,created_at,expires_at,user_agent) VALUES(?,?,?,?,?)",
-            (sid, rep_id, utc_now(), session_expiry(), self.headers.get("User-Agent", "")),
+            "INSERT INTO team_rep_sessions(session_id,representative_id,created_at,expires_at,csrf_token,user_agent) VALUES(?,?,?,?,?,?)",
+            (sid, rep_id, utc_now(), session_expiry(), secrets.token_urlsafe(32), self.headers.get("User-Agent", "")),
         )
         return_to = state.get("return_to") or "/team"
         if not str(return_to).startswith("/"):
@@ -1994,10 +2068,18 @@ class Handler(BaseHTTPRequestHandler):
                     self.team_verify_page(db, query)
                     return
                 if path == "/team/logout":
-                    sid = self.cookie_value("mm_team_session")
-                    if sid:
-                        db.execute("DELETE FROM team_rep_sessions WHERE session_id=?", (sid,))
-                    self.clear_team_cookie_and_redirect("/")
+                    if not self.current_team_representative(db):
+                        self.clear_team_cookie_and_redirect("/")
+                        return
+                    self.send_text(
+                        "<!doctype html><html lang='ru'><head><meta charset='utf-8'><title>Выход</title>"
+                        + self.site_css()
+                        + "</head><body><main class='site'><section class='auth-card'><h1>Выйти из кабинета?</h1>"
+                        + "<form method='post' action='/team/logout'><button class='primary' type='submit'>Выйти</button></form>"
+                        + "<p><a class='button' href='/team'>Отмена</a></p></section></main></body></html>",
+                        200,
+                        "text/html; charset=utf-8",
+                    )
                     return
                 if path == "/team":
                     rep = self.current_team_representative(db)
@@ -2050,10 +2132,18 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": True, "event": event, "links": self.organizer_mobile_timing_links(db, event)})
                     return
                 if path == "/logout":
-                    sid = self.cookie_value("mm_session")
-                    if sid:
-                        db.execute("DELETE FROM organizer_sessions WHERE session_id=?", (sid,))
-                    self.clear_session_cookie_and_redirect("/")
+                    if not self.current_organizer(db):
+                        self.clear_session_cookie_and_redirect("/")
+                        return
+                    self.send_text(
+                        "<!doctype html><html lang='ru'><head><meta charset='utf-8'><title>Выход</title>"
+                        + self.site_css()
+                        + "</head><body><main class='site'><section class='auth-card'><h1>Выйти из кабинета?</h1>"
+                        + "<form method='post' action='/logout'><button class='primary' type='submit'>Выйти</button></form>"
+                        + "<p><a class='button' href='/admin'>Отмена</a></p></section></main></body></html>",
+                        200,
+                        "text/html; charset=utf-8",
+                    )
                     return
                 if path == "/organizer":
                     self.redirect("/admin")
@@ -2207,6 +2297,30 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(self.organizer_mobile_login(db, data))
                 return
 
+            if path == "/logout":
+                form = self.read_form()
+                with connect() as db:
+                    self.require_organizer(db)
+                    self.require_csrf(db, form)
+                    db.execute(
+                        "DELETE FROM organizer_sessions WHERE session_id=?",
+                        (self.cookie_value("mm_session"),),
+                    )
+                self.clear_session_cookie_and_redirect("/")
+                return
+
+            if path == "/team/logout":
+                form = self.read_form()
+                with connect() as db:
+                    self.require_team_representative(db)
+                    self.require_csrf(db, form, team=True)
+                    db.execute(
+                        "DELETE FROM team_rep_sessions WHERE session_id=?",
+                        (self.cookie_value("mm_team_session"),),
+                    )
+                self.clear_team_cookie_and_redirect("/")
+                return
+
             if path == "/login":
                 form = self.read_form()
                 with connect() as db:
@@ -2220,7 +2334,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.redirect("/login?msg=" + urllib.parse.quote("Организатор ещё не подтверждён"))
                         return
                     sid = secrets.token_urlsafe(32)
-                    db.execute("INSERT INTO organizer_sessions(session_id,organizer_id,created_at,expires_at,user_agent) VALUES(?,?,?,?,?)", (sid, row["organizer_id"], utc_now(), session_expiry(), self.headers.get("User-Agent", "")))
+                    db.execute("INSERT INTO organizer_sessions(session_id,organizer_id,created_at,expires_at,csrf_token,user_agent) VALUES(?,?,?,?,?,?)", (sid, row["organizer_id"], utc_now(), session_expiry(), secrets.token_urlsafe(32), self.headers.get("User-Agent", "")))
                 self.set_session_cookie_and_redirect(sid, "/admin")
                 return
 
@@ -2256,7 +2370,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.redirect("/team/login?msg=" + urllib.parse.quote("Email ещё не подтверждён"))
                         return
                     sid = secrets.token_urlsafe(32)
-                    db.execute("INSERT INTO team_rep_sessions(session_id,representative_id,created_at,expires_at,user_agent) VALUES(?,?,?,?,?)", (sid, row["representative_id"], utc_now(), session_expiry(), self.headers.get("User-Agent", "")))
+                    db.execute("INSERT INTO team_rep_sessions(session_id,representative_id,created_at,expires_at,csrf_token,user_agent) VALUES(?,?,?,?,?,?)", (sid, row["representative_id"], utc_now(), session_expiry(), secrets.token_urlsafe(32), self.headers.get("User-Agent", "")))
                 self.set_team_cookie_and_redirect(sid, "/team")
                 return
 
@@ -2264,6 +2378,7 @@ class Handler(BaseHTTPRequestHandler):
                 form = self.read_form()
                 with connect() as db:
                     rep = self.require_team_representative(db)
+                    self.require_csrf(db, form, team=True)
                     redirect_url = self.handle_team_action(db, form, rep)
                 self.redirect(redirect_url)
                 return
@@ -2272,6 +2387,7 @@ class Handler(BaseHTTPRequestHandler):
                 form = self.read_form()
                 with connect() as db:
                     org = self.require_organizer(db)
+                    self.require_csrf(db, form)
                     self.update_organizer_account(db, form, org)
                 self.redirect("/admin/account?msg=" + urllib.parse.quote("Профиль обновлён"))
                 return
@@ -2280,6 +2396,7 @@ class Handler(BaseHTTPRequestHandler):
                 form = self.read_form()
                 with connect() as db:
                     org = self.require_organizer(db)
+                    self.require_csrf(db, form)
                     redirect_event = self.handle_admin_action(db, form, org)
                     redirect_tab = form.get("tab") or ""
                 if redirect_event:
@@ -2302,9 +2419,11 @@ class Handler(BaseHTTPRequestHandler):
                     return
 
                 if path == "/api/events":
-                    event = self.create_or_update_event(db, data)
-                    self.send_json({"ok": True, "event": event, "event_qr": self.event_qr_payload(event)})
-                    return
+                    raise HttpError(
+                        401,
+                        "ORGANIZER_LOGIN_REQUIRED",
+                        "Создание соревнования доступно только авторизованному организатору",
+                    )
 
                 if path.startswith("/api/events/"):
                     parts = path.strip("/").split("/")
@@ -2847,6 +2966,36 @@ class Handler(BaseHTTPRequestHandler):
                     json.dumps(mark, ensure_ascii=False),
                 ),
             )
+            participant_id = str(mark.get("participant_id") or "")
+            if participant_id:
+                participant = db.execute(
+                    "SELECT course_id,actual_start_time,status FROM participants WHERE event_id=? AND participant_id=?",
+                    (event["event_id"], participant_id),
+                ).fetchone()
+                if participant:
+                    course = db.execute(
+                        "SELECT finish_cp_id FROM courses WHERE event_id=? AND course_id=?",
+                        (event["event_id"], str(participant["course_id"] or "")),
+                    ).fetchone()
+                    finish_cp_id = str((course["finish_cp_id"] if course else "") or event.get("finish_cp_id") or "FINISH")
+                    is_finish = str(mark.get("cp_id") or "").casefold() == finish_cp_id.casefold()
+                    supplied_start = str(mark.get("actual_start_time") or "")
+                    db.execute(
+                        """
+                        UPDATE participants
+                        SET actual_start_time=CASE
+                              WHEN COALESCE(actual_start_time,'')='' AND ?!='' THEN ?
+                              ELSE actual_start_time
+                            END,
+                            status=CASE
+                              WHEN ? THEN 'FINISHED'
+                              WHEN COALESCE(status,'') IN ('REGISTERED','PRE_REGISTERED','') THEN 'ON_COURSE'
+                              ELSE status
+                            END
+                        WHERE event_id=? AND participant_id=?
+                        """,
+                        (supplied_start, supplied_start, is_finish, event["event_id"], participant_id),
+                    )
             accepted.append({"mark_id": mark_id, "status": status, "flags": flags})
         return accepted
 
@@ -3269,8 +3418,8 @@ class Handler(BaseHTTPRequestHandler):
                 f"<tr data-course='{esc(course)}' data-name='{esc((name_text + ' ' + str(p.get('bib_number') or '')).lower())}'><td>{i}</td><td><span class='pill' style='--course:{esc(color)}'>{esc(course)}</span></td><td>{p.get('bib_number') or ''}</td><td><a class='person-link' href='/public/{urllib.parse.quote(event_id)}/participant/{pid}'>{name}</a></td><td>{esc(str(p.get('organization') or '—'))}</td><td><strong>{result}</strong></td><td>{p.get('marks_count') or 0}</td><td>{p.get('track_points_count') or 0}</td><td><span class='status {status_class}'>{status}</span></td></tr>"
             )
         courses_opts = "".join([f"<option value='{esc(c)}'>{esc(c)}</option>" for c in course_names])
-        latest_json = json.dumps(latest_points, ensure_ascii=False)
-        colors_json = json.dumps(course_colors, ensure_ascii=False)
+        latest_json = json_for_script(latest_points)
+        colors_json = json_for_script(course_colors)
         event_id_q = urllib.parse.quote(event_id)
         html = f"""<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>{esc(event['event_name'])} — live</title>{self.public_css()}<link rel='stylesheet' href='https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'><script src='https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'></script></head><body>{self.global_nav(event, 'results')}<main class='page'><section class='hero'><div><div class='eyebrow'>Мобильная отметка Live</div><h1>{esc(event['event_name'])}</h1><p class='muted'>Онлайн-результаты, текущие GPS-позиции, дистанции по цветам и быстрый переход к треку участника.</p></div><div class='hero-actions'><a class='button primary' href='/public/{event_id_q}/map'>GPS-трансляция</a><a class='button' href='/public/{event_id_q}/report' target='_blank'>Печать / PDF</a><button class='button' onclick='location.reload()'>Обновить</button><div class='refresh-box'>Автообновление <span id='countdown'>15</span>с</div></div></section><section class='stats-grid'><article class='stat-card'><div class='stat-label'>Всего участников</div><div class='stat-value'>{total}</div></article><article class='stat-card'><div class='stat-label'>Финишировали</div><div class='stat-value'>{finishers}</div></article><article class='stat-card'><div class='stat-label'>Есть GPS</div><div class='stat-value'>{gps_users}</div></article><article class='stat-card'><div class='stat-label'>Всего отметок КП</div><div class='stat-value'>{total_marks}</div></article></section><section class='panel'><div class='panel-head'><h2>Последние GPS-позиции</h2><span class='muted'>Цвет точки соответствует дистанции</span></div><div id='overview-map' class='map map-medium'></div><div id='legend' class='legend'></div></section><section class='panel'><div class='panel-head'><h2>Таблица лидеров</h2><div class='toolbar'><input id='nameFilter' type='search' placeholder='Поиск по фамилии или номеру'><select id='courseFilter'><option value=''>Все дистанции</option>{courses_opts}</select></div></div><div class='table-wrap'><table id='resultsTable'><thead><tr><th>#</th><th>Дистанция</th><th>№</th><th>Участник</th><th>Коллектив</th><th>Результат</th><th>КП</th><th>GPS</th><th>Статус</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div></section></main><script>const latestPoints={latest_json};const courseColors={colors_json};const map=L.map('overview-map');L.tileLayer('https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',{{maxZoom:19,attribution:'© OpenStreetMap'}}).addTo(map);const group=L.featureGroup().addTo(map);latestPoints.forEach(p=>{{if(p.lat==null||p.lon==null)return;const name=[p.last_name||'',p.first_name||'',p.middle_name||''].join(' ').trim();const course=p.course_id||'Без дистанции';const color=(p.participant_color&&String(p.participant_color).startsWith('#'))?p.participant_color:(courseColors[course]||'#1565c0');L.circleMarker([p.lat,p.lon],{{radius:8,weight:2,color:color,fillColor:color,fillOpacity:.9}}).bindPopup(`<strong>${{name||'Участник'}}</strong><br>№ ${{p.bib_number||''}} • ${{course}}<br>${{p.timestamp_device||''}}`).addTo(group);}});if(group.getLayers().length){{map.fitBounds(group.getBounds(),{{padding:[20,20]}});}}else{{map.setView([56.01,92.85],11);}}document.getElementById('legend').innerHTML=Object.entries(courseColors).map(([c,col])=>`<span class='legend-item'><i style='background:${{col}}'></i>${{c}}</span>`).join('');const nameInput=document.getElementById('nameFilter');const courseSelect=document.getElementById('courseFilter');function applyFilters(){{const q=(nameInput.value||'').trim().toLowerCase();const c=courseSelect.value;document.querySelectorAll('#resultsTable tbody tr').forEach(tr=>{{const okName=!q||tr.dataset.name.includes(q);const okCourse=!c||tr.dataset.course===c;tr.style.display=(okName&&okCourse)?'':'none';}});}}nameInput.addEventListener('input',applyFilters);courseSelect.addEventListener('change',applyFilters);let seconds=15;setInterval(()=>{{seconds--;if(seconds<=0){{location.reload();return;}}document.getElementById('countdown').textContent=String(seconds);}},1000);</script></body></html>"""
         self.send_text(html, 200, "text/html; charset=utf-8")
@@ -3443,6 +3592,7 @@ body{{background:#f6f8fb;color:var(--live-text);font-family:Inter,Arial,Helvetic
 const api="/api/public/events/{event_id_q}/results";
 let all=[], selectedCourse="", selectedGroup="", auto=false, autoTimer=null;
 const TOP_N=6;
+function h(v){{return String(v??"").replace(/[&<>"']/g,ch=>({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[ch]));}}
 function fmt(sec){{ if(sec===null||sec===undefined||isNaN(sec)) return "—"; sec=Math.max(0,Math.round(sec)); const h=Math.floor(sec/3600),m=Math.floor((sec%3600)/60),s=sec%60; return (h?String(h)+":":"")+String(m).padStart(2,"0")+":"+String(s).padStart(2,"0"); }}
 function nameOf(p){{return [p.last_name,p.first_name,p.middle_name].filter(Boolean).join(" ")||"Без имени";}}
 function groupOf(p){{return p.group_name||"Без группы";}}
@@ -3451,9 +3601,9 @@ function sessionOf(p){{return p.session_name||([p.session_date,p.session_time].f
 function resultSort(a,b){{const af=a.result_seconds!==null&&a.result_seconds!==undefined,bf=b.result_seconds!==null&&b.result_seconds!==undefined;if(af!==bf)return af?-1:1;if(af&&bf)return a.result_seconds-b.result_seconds;return Number(a.bib_number||999999)-Number(b.bib_number||999999);}}
 function places(arr){{let pos=0,last=null;return arr.map((p,i)=>{{let place="";if(p.result_seconds!==null&&p.result_seconds!==undefined){{if(last!==p.result_seconds){{pos=i+1;last=p.result_seconds;}}place=pos;}}return [p,place];}});}}
 function filteredBase(){{return all.filter(p=>(!selectedCourse||sessionOf(p)===selectedCourse)&&(!selectedGroup||groupOf(p)===selectedGroup));}}
-function renderTabs(){{const courses=[...new Set(all.map(sessionOf))].sort(); if(!selectedCourse&&courses.length) selectedCourse=courses[0]; const el=document.getElementById("courseTabs"); el.innerHTML=courses.map(c=>`<button class="live-tab ${{selectedCourse===c?'active':''}}" data-course="${{c.replaceAll('"','&quot;')}}">${{c}}</button>`).join(""); el.querySelectorAll(".live-tab").forEach(b=>b.onclick=()=>{{selectedCourse=b.dataset.course; selectedGroup=""; render();}});}}
-function renderPills(){{const base=all.filter(p=>!selectedCourse||sessionOf(p)===selectedCourse); const groups=[...new Set(base.map(groupOf))].sort(); const el=document.getElementById("groupPills"); el.innerHTML=`<button class="group-pill ${{!selectedGroup?'active':''}}" data-group="">Все</button>`+groups.map(g=>`<button class="group-pill ${{selectedGroup===g?'active':''}}" data-group="${{g.replaceAll('"','&quot;')}}">${{g}}</button>`).join(""); el.querySelectorAll(".group-pill").forEach(b=>b.onclick=()=>{{selectedGroup=b.dataset.group||""; render();}});}}
-function renderCards(){{const q=(document.getElementById("search").value||"").toLowerCase().trim(); const cards=document.getElementById("cards"); const searchTable=document.getElementById("searchTable"); if(q){{const found=places(all.filter(p=>(String(p.bib_number||"")+" "+nameOf(p)+" "+String(p.organization||"")+" "+groupOf(p)+" "+courseOf(p)).toLowerCase().includes(q)).sort(resultSort)); document.getElementById("searchRows").innerHTML=found.map(([p,pl])=>`<tr><td>${{pl||""}}</td><td>${{p.bib_number||""}}</td><td>${{nameOf(p)}}</td><td>${{groupOf(p)}}</td><td>${{p.organization||""}}</td><td><b>${{fmt(p.result_seconds)}}</b></td></tr>`).join("")||`<tr><td colspan="6">Ничего не найдено</td></tr>`; cards.style.display="none"; searchTable.style.display="block"; return;}} cards.style.display="grid"; searchTable.style.display="none"; const base=all.filter(p=>!selectedCourse||sessionOf(p)===selectedCourse); const groups=(selectedGroup?[selectedGroup]:[...new Set(base.map(groupOf))].sort()); cards.innerHTML=groups.map(g=>{{const arr=places(base.filter(p=>groupOf(p)===g).sort(resultSort)).slice(0,TOP_N); return `<article class="group-card"><div class="group-card-head"><span class="group-name">${{g}}</span><span class="group-sub">первые ${{TOP_N}}</span></div>${{arr.length?`<div class="result-list">${{arr.map(([p,pl])=>`<div class="result-row"><div class="result-place">${{pl||""}}</div><div class="result-name">${{p.bib_number?String(p.bib_number)+" ":""}}${{nameOf(p)}}</div><div class="result-team">${{p.organization||""}}</div><div class="result-time">${{fmt(p.result_seconds)}}</div></div>`).join("")}}</div>`:`<div class="empty">Нет результатов</div>`}}</article>`;}}).join("");}}
+function renderTabs(){{const courses=[...new Set(all.map(sessionOf))].sort(); if(!selectedCourse&&courses.length) selectedCourse=courses[0]; const el=document.getElementById("courseTabs"); el.innerHTML=courses.map(c=>`<button class="live-tab ${{selectedCourse===c?'active':''}}" data-course="${{h(c)}}">${{h(c)}}</button>`).join(""); el.querySelectorAll(".live-tab").forEach(b=>b.onclick=()=>{{selectedCourse=b.dataset.course; selectedGroup=""; render();}});}}
+function renderPills(){{const base=all.filter(p=>!selectedCourse||sessionOf(p)===selectedCourse); const groups=[...new Set(base.map(groupOf))].sort(); const el=document.getElementById("groupPills"); el.innerHTML=`<button class="group-pill ${{!selectedGroup?'active':''}}" data-group="">Все</button>`+groups.map(g=>`<button class="group-pill ${{selectedGroup===g?'active':''}}" data-group="${{h(g)}}">${{h(g)}}</button>`).join(""); el.querySelectorAll(".group-pill").forEach(b=>b.onclick=()=>{{selectedGroup=b.dataset.group||""; render();}});}}
+function renderCards(){{const q=(document.getElementById("search").value||"").toLowerCase().trim(); const cards=document.getElementById("cards"); const searchTable=document.getElementById("searchTable"); if(q){{const found=places(all.filter(p=>(String(p.bib_number||"")+" "+nameOf(p)+" "+String(p.organization||"")+" "+groupOf(p)+" "+courseOf(p)).toLowerCase().includes(q)).sort(resultSort)); document.getElementById("searchRows").innerHTML=found.map(([p,pl])=>`<tr><td>${{h(pl)}}</td><td>${{h(p.bib_number)}}</td><td>${{h(nameOf(p))}}</td><td>${{h(groupOf(p))}}</td><td>${{h(p.organization)}}</td><td><b>${{h(fmt(p.result_seconds))}}</b></td></tr>`).join("")||`<tr><td colspan="6">Ничего не найдено</td></tr>`; cards.style.display="none"; searchTable.style.display="block"; return;}} cards.style.display="grid"; searchTable.style.display="none"; const base=all.filter(p=>!selectedCourse||sessionOf(p)===selectedCourse); const groups=(selectedGroup?[selectedGroup]:[...new Set(base.map(groupOf))].sort()); cards.innerHTML=groups.map(g=>{{const arr=places(base.filter(p=>groupOf(p)===g).sort(resultSort)).slice(0,TOP_N); return `<article class="group-card"><div class="group-card-head"><span class="group-name">${{h(g)}}</span><span class="group-sub">первые ${{TOP_N}}</span></div>${{arr.length?`<div class="result-list">${{arr.map(([p,pl])=>`<div class="result-row"><div class="result-place">${{h(pl)}}</div><div class="result-name">${{h(p.bib_number?String(p.bib_number)+" ":"")}}${{h(nameOf(p))}}</div><div class="result-team">${{h(p.organization)}}</div><div class="result-time">${{h(fmt(p.result_seconds))}}</div></div>`).join("")}}</div>`:`<div class="empty">Нет результатов</div>`}}</article>`;}}).join("");}}
 function renderStats(){{const base=filteredBase(); const fin=all.filter(p=>p.result_seconds!==null&&p.result_seconds!==undefined).length; const marks=all.reduce((a,p)=>a+Number(p.marks_count||0),0); document.getElementById("stats").textContent=`участников: ${{all.length}} · финишировали: ${{fin}} · отметок: ${{marks}}`;}}
 function render(){{renderTabs();renderPills();renderCards();renderStats(); document.getElementById("pageTitle").textContent=selectedCourse||"{esc(event.get('event_name') or event_id)}";}}
 async function refresh(){{try{{const r=await fetch(api,{{cache:"no-store"}}); const j=await r.json(); all=j.participants||[]; render(); document.getElementById("updated").textContent="обновлено "+new Date().toLocaleTimeString();}}catch(e){{document.getElementById("updated").textContent="ошибка обновления";console.warn(e);}}}}
@@ -3547,6 +3697,7 @@ body{{background:#eef3f8;color:#172033;font-family:Arial,Helvetica,sans-serif}}
 <script>
 const api="/api/public/events/{event_id_q}/results";
 let data=[], selectedGroup="", auto=false, autoTimer=null, groupsList=[];
+function h(v){{return String(v??"").replace(/[&<>"']/g,ch=>({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[ch]));}}
 function fmt(sec){{ if(sec===null||sec===undefined||isNaN(sec)) return "—"; sec=Math.max(0,Math.round(sec)); const h=Math.floor(sec/3600), m=Math.floor((sec%3600)/60), s=sec%60; return (h?String(h)+":":"")+String(m).padStart(2,"0")+":"+String(s).padStart(2,"0"); }}
 function nameOf(p){{return [p.last_name,p.first_name,p.middle_name].filter(Boolean).join(" ")||"Без имени";}}
 function timeOnly(v){{if(!v)return "—"; const d=new Date(v); return isNaN(d)?String(v).slice(11,19):d.toLocaleTimeString();}}
@@ -3555,9 +3706,9 @@ function statusClass(s){{s=String(s||"").toUpperCase(); if(s==="REGISTERED"||s==
 function statusText(p){{ if(p.result_seconds!==null&&p.result_seconds!==undefined)return "OK"; if(p.actual_start_time||p.first_mark_time)return "на дистанции"; return p.status||"заявлен"; }}
 function sortResults(arr){{return arr.slice().sort((a,b)=>{{ const af=a.result_seconds!==null&&a.result_seconds!==undefined, bf=b.result_seconds!==null&&b.result_seconds!==undefined; if(af!==bf)return af?-1:1; if(af&&bf)return a.result_seconds-b.result_seconds; return Number(a.bib_number||999999)-Number(b.bib_number||999999); }});}}
 function computePlaces(arr){{let pos=0,last=null; return arr.map((p,i)=>{{let place=""; if(p.result_seconds!==null&&p.result_seconds!==undefined){{ if(last!==p.result_seconds){{pos=i+1;last=p.result_seconds;}} place=pos; }} return [p,place];}});}}
-function renderGroups(){{ const counts={{}}; data.forEach(p=>counts[groupOf(p)]=(counts[groupOf(p)]||0)+1); groupsList=Object.keys(counts).sort(); const html=`<button class="group-btn ${{!selectedGroup?'active':''}}" data-g=""><span>Все</span><small>${{data.length}}</small></button>`+groupsList.map(g=>`<button class="group-btn ${{selectedGroup===g?'active':''}}" data-g="${{g.replaceAll('"','&quot;')}}"><span>${{g}}</span><small>${{counts[g]}}</small></button>`).join(""); document.getElementById("groups").innerHTML=html; document.querySelectorAll(".group-btn").forEach(b=>b.onclick=()=>{{selectedGroup=b.dataset.g||""; render();}});}}
-function renderTable(){{ const q=(document.getElementById("search").value||"").toLowerCase().trim(); let arr=data.filter(p=>(!selectedGroup||groupOf(p)===selectedGroup)); if(q)arr=arr.filter(p=>(String(p.bib_number||"")+" "+nameOf(p)+" "+String(p.organization||"")+" "+groupOf(p)).toLowerCase().includes(q)); const sorted=computePlaces(sortResults(arr)); const leader=sorted.find(x=>x[0].result_seconds!==null&&x[0].result_seconds!==undefined); const leaderTime=leader?leader[0].result_seconds:null; document.getElementById("tableTitle").textContent=selectedGroup?selectedGroup:"Все группы"; document.getElementById("resultsBody").innerHTML=sorted.map(([p,place])=>{{ const lag=(leaderTime!==null&&p.result_seconds!==null&&p.result_seconds!==undefined&&p.result_seconds!==leaderTime)?"+"+fmt(p.result_seconds-leaderTime):""; return `<tr><td class="place">${{place||""}}</td><td><span class="bib">${{p.bib_number||"—"}}</span></td><td><div class="name">${{nameOf(p)}}</div><div class="team">${{p.organization||""}}</div></td><td>${{p.birth_year||""}}</td><td>${{p.organization||""}}</td><td class="result">${{fmt(p.result_seconds)}}</td><td class="lag">${{lag}}</td><td>${{groupOf(p)}}</td><td>${{timeOnly(p.actual_start_time||p.planned_start_time||p.first_mark_time)}}</td><td class="${{statusClass(p.status)}}">${{statusText(p)}}</td></tr>`; }}).join("")||`<tr><td colspan="10">Нет данных</td></tr>`;}}
-function renderActivity(){{ const items=[]; data.forEach(p=>{{ if(p.finish_time)items.push({{t:p.finish_time,main:`Финиш: №${{p.bib_number||""}} ${{nameOf(p)}}`,sub:`${{groupOf(p)}} · ${{fmt(p.result_seconds)}}`}}); else if(p.first_mark_time)items.push({{t:p.first_mark_time,main:`Отметка: №${{p.bib_number||""}} ${{nameOf(p)}}`,sub:`${{groupOf(p)}}`}}); }}); items.sort((a,b)=>Date.parse(b.t)-Date.parse(a.t)); document.getElementById("lastActivity").innerHTML=items.slice(0,8).map(x=>`<div class="last-item"><b>${{x.main}}</b><span>${{timeOnly(x.t)}} · ${{x.sub}}</span></div>`).join("")||`<div class="last-item"><span>Данные ещё не поступили</span></div>`;}}
+function renderGroups(){{ const counts={{}}; data.forEach(p=>counts[groupOf(p)]=(counts[groupOf(p)]||0)+1); groupsList=Object.keys(counts).sort(); const html=`<button class="group-btn ${{!selectedGroup?'active':''}}" data-g=""><span>Все</span><small>${{data.length}}</small></button>`+groupsList.map(g=>`<button class="group-btn ${{selectedGroup===g?'active':''}}" data-g="${{h(g)}}"><span>${{h(g)}}</span><small>${{counts[g]}}</small></button>`).join(""); document.getElementById("groups").innerHTML=html; document.querySelectorAll(".group-btn").forEach(b=>b.onclick=()=>{{selectedGroup=b.dataset.g||""; render();}});}}
+function renderTable(){{ const q=(document.getElementById("search").value||"").toLowerCase().trim(); let arr=data.filter(p=>(!selectedGroup||groupOf(p)===selectedGroup)); if(q)arr=arr.filter(p=>(String(p.bib_number||"")+" "+nameOf(p)+" "+String(p.organization||"")+" "+groupOf(p)).toLowerCase().includes(q)); const sorted=computePlaces(sortResults(arr)); const leader=sorted.find(x=>x[0].result_seconds!==null&&x[0].result_seconds!==undefined); const leaderTime=leader?leader[0].result_seconds:null; document.getElementById("tableTitle").textContent=selectedGroup?selectedGroup:"Все группы"; document.getElementById("resultsBody").innerHTML=sorted.map(([p,place])=>{{ const lag=(leaderTime!==null&&p.result_seconds!==null&&p.result_seconds!==undefined&&p.result_seconds!==leaderTime)?"+"+fmt(p.result_seconds-leaderTime):""; return `<tr><td class="place">${{h(place)}}</td><td><span class="bib">${{h(p.bib_number||"—")}}</span></td><td><div class="name">${{h(nameOf(p))}}</div><div class="team">${{h(p.organization)}}</div></td><td>${{h(p.birth_year)}}</td><td>${{h(p.organization)}}</td><td class="result">${{h(fmt(p.result_seconds))}}</td><td class="lag">${{h(lag)}}</td><td>${{h(groupOf(p))}}</td><td>${{h(timeOnly(p.actual_start_time||p.planned_start_time||p.first_mark_time))}}</td><td class="${{statusClass(p.status)}}">${{h(statusText(p))}}</td></tr>`; }}).join("")||`<tr><td colspan="10">Нет данных</td></tr>`;}}
+function renderActivity(){{ const items=[]; data.forEach(p=>{{ if(p.finish_time)items.push({{t:p.finish_time,main:`Финиш: №${{p.bib_number||""}} ${{nameOf(p)}}`,sub:`${{groupOf(p)}} · ${{fmt(p.result_seconds)}}`}}); else if(p.first_mark_time)items.push({{t:p.first_mark_time,main:`Отметка: №${{p.bib_number||""}} ${{nameOf(p)}}`,sub:`${{groupOf(p)}}`}}); }}); items.sort((a,b)=>Date.parse(b.t)-Date.parse(a.t)); document.getElementById("lastActivity").innerHTML=items.slice(0,8).map(x=>`<div class="last-item"><b>${{h(x.main)}}</b><span>${{h(timeOnly(x.t))}} · ${{h(x.sub)}}</span></div>`).join("")||`<div class="last-item"><span>Данные ещё не поступили</span></div>`;}}
 function renderStats(){{document.getElementById("stTotal").textContent=data.length; document.getElementById("stFinished").textContent=data.filter(p=>p.result_seconds!==null&&p.result_seconds!==undefined).length; document.getElementById("stStarted").textContent=data.filter(p=>(p.actual_start_time||p.first_mark_time)&&(p.result_seconds===null||p.result_seconds===undefined)).length; const stMarks=document.getElementById("stMarks"); if(stMarks) stMarks.textContent=data.reduce((a,p)=>a+Number(p.marks_count||0),0);}}
 function render(){{renderGroups();renderStats();renderActivity();renderTable();}}
 async function refresh(){{try{{const r=await fetch(api,{{cache:"no-store"}}); const j=await r.json(); data=j.participants||[]; render(); document.getElementById("updated").textContent="обновлено "+new Date().toLocaleTimeString();}}catch(e){{document.getElementById("updated").textContent="ошибка обновления";console.warn(e);}}}}
@@ -3638,6 +3789,7 @@ const eventId="{event_id_q}";
 const apiResults="/api/public/events/"+eventId+"/results";
 const apiLive="/api/events/"+eventId+"/gps/live.json?token={token_q}";
 let currentGroup="";
+function h(v){{return String(v??"").replace(/[&<>"']/g,ch=>({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[ch]));}}
 function fmt(sec){{ if(sec===null||sec===undefined) return "—"; sec=Math.max(0,Math.round(sec)); const h=Math.floor(sec/3600), m=Math.floor((sec%3600)/60), s=sec%60; return (h?String(h)+":":"")+String(m).padStart(2,"0")+":"+String(s).padStart(2,"0"); }}
 function nameOf(p){{ return [p.last_name,p.first_name,p.middle_name].filter(Boolean).join(" ") || "Без имени"; }}
 function markTime(v){{ if(!v) return "—"; const d=new Date(v); return isNaN(d)?String(v):d.toLocaleTimeString(); }}
@@ -3646,7 +3798,7 @@ function render(payload, gps) {{
   const groups=[...new Set(participants.map(p=>p.group_name||p.course_id||"Без группы"))].sort();
   const sel=document.getElementById("groupFilter");
   const old=sel.value;
-  sel.innerHTML="<option value=''>Все группы</option>"+groups.map(g=>`<option value="${{g.replaceAll('"','&quot;')}}">${{g}}</option>`).join("");
+  sel.innerHTML="<option value=''>Все группы</option>"+groups.map(g=>`<option value="${{h(g)}}">${{h(g)}}</option>`).join("");
   sel.value=groups.includes(old)?old:"";
   currentGroup=sel.value;
   const filtered=participants.filter(p=>!currentGroup || (p.group_name||p.course_id||"Без группы")===currentGroup);
@@ -3659,13 +3811,13 @@ function render(payload, gps) {{
   document.getElementById("stFinished").textContent=participants.filter(p=>p.result_seconds!==null && p.result_seconds!==undefined).length;
   const stMarks=document.getElementById("stMarks"); if(stMarks) stMarks.textContent=totalMarks;
   document.getElementById("stGps").textContent=gpsUsers;
-  document.getElementById("leaders").innerHTML=(finishers.slice(0,8).map((p,i)=>`<div class='leader'><div class='place'>${{i+1}}</div><div class='person'><b>${{nameOf(p)}}</b><span>№ ${{p.bib_number||""}} · ${{p.group_name||p.course_id||""}} · ${{p.organization||""}}</span></div><div class='result'>${{fmt(p.result_seconds)}}</div></div>`).join("") || "<div class='muted-tv'>Пока нет финишировавших</div>");
-  document.getElementById("finishes").innerHTML=(finishers.slice(-8).reverse().map(p=>`<div class='row'><span class='bib'>${{p.bib_number||"—"}}</span><div><b>${{nameOf(p)}}</b><br><span class='muted-tv'>${{p.group_name||p.course_id||""}}</span></div><span class='time'>${{fmt(p.result_seconds)}}</span></div>`).join("") || "<div class='muted-tv'>Финишей пока нет</div>");
-  document.getElementById("onCourse").innerHTML=(started.slice(0,10).map(p=>`<div class='row'><span class='bib'>${{p.bib_number||"—"}}</span><div><b>${{nameOf(p)}}</b><br><span class='muted-tv'>${{p.group_name||p.course_id||""}}</span></div><span class='time'>идёт</span></div>`).join("") || "<div class='muted-tv'>Нет активных участников</div>");
+  document.getElementById("leaders").innerHTML=(finishers.slice(0,8).map((p,i)=>`<div class='leader'><div class='place'>${{i+1}}</div><div class='person'><b>${{h(nameOf(p))}}</b><span>№ ${{h(p.bib_number)}} · ${{h(p.group_name||p.course_id)}} · ${{h(p.organization)}}</span></div><div class='result'>${{h(fmt(p.result_seconds))}}</div></div>`).join("") || "<div class='muted-tv'>Пока нет финишировавших</div>");
+  document.getElementById("finishes").innerHTML=(finishers.slice(-8).reverse().map(p=>`<div class='row'><span class='bib'>${{h(p.bib_number||"—")}}</span><div><b>${{h(nameOf(p))}}</b><br><span class='muted-tv'>${{h(p.group_name||p.course_id)}}</span></div><span class='time'>${{h(fmt(p.result_seconds))}}</span></div>`).join("") || "<div class='muted-tv'>Финишей пока нет</div>");
+  document.getElementById("onCourse").innerHTML=(started.slice(0,10).map(p=>`<div class='row'><span class='bib'>${{h(p.bib_number||"—")}}</span><div><b>${{h(nameOf(p))}}</b><br><span class='muted-tv'>${{h(p.group_name||p.course_id)}}</span></div><span class='time'>идёт</span></div>`).join("") || "<div class='muted-tv'>Нет активных участников</div>");
   const latest=[];
   participants.forEach(p=>{{ if(p.first_mark_time) latest.push({{t:p.first_mark_time,txt:`№ ${{p.bib_number||""}} ${{nameOf(p)}}`,sub:`отметки: ${{p.marks_count||0}} · ${{p.group_name||p.course_id||""}}`}}); if(p.finish_time) latest.push({{t:p.finish_time,txt:`Финиш № ${{p.bib_number||""}} ${{nameOf(p)}}`,sub:fmt(p.result_seconds)}}); }});
   latest.sort((a,b)=>Date.parse(b.t)-Date.parse(a.t));
-  document.getElementById("marks").innerHTML=(latest.slice(0,10).map(x=>`<div class='row'><span class='time'>${{markTime(x.t)}}</span><div><b>${{x.txt}}</b><br><span class='muted-tv'>${{x.sub}}</span></div><span></span></div>`).join("") || "<div class='muted-tv'>Отметок пока нет</div>");
+  document.getElementById("marks").innerHTML=(latest.slice(0,10).map(x=>`<div class='row'><span class='time'>${{h(markTime(x.t))}}</span><div><b>${{h(x.txt)}}</b><br><span class='muted-tv'>${{h(x.sub)}}</span></div><span></span></div>`).join("") || "<div class='muted-tv'>Отметок пока нет</div>");
   document.getElementById("updated").textContent="обновлено "+new Date().toLocaleTimeString();
 }}
 async function refresh(){{
@@ -3696,9 +3848,9 @@ setInterval(refresh,7000);
         course_colors = live_bundle["course_colors"]
         course_routes = live_bundle["course_routes"]
 
-        data_json = json.dumps(data, ensure_ascii=False)
-        colors_json = json.dumps(course_colors, ensure_ascii=False)
-        routes_json = json.dumps(course_routes, ensure_ascii=False)
+        data_json = json_for_script(data)
+        colors_json = json_for_script(course_colors)
+        routes_json = json_for_script(course_routes)
         event_id_q = urllib.parse.quote(event_id)
 
         html = f"""<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>{esc(event['event_name'])} — GPS и дистанции</title>{self.public_css()}<link rel='stylesheet' href='https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'><script src='https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'></script><style>.course-panel{{display:grid;gap:10px;margin:10px 0 16px}}.course-check{{display:grid;grid-template-columns:auto 1fr auto;gap:8px;align-items:center;border:1px solid var(--line);border-radius:14px;padding:10px;background:#fff}}.course-check input{{width:auto}}.course-dot{{width:14px;height:14px;border-radius:50%;display:inline-block}}.cp-label{{background:#fff;border:2px solid #111;border-radius:999px;padding:2px 6px;font-weight:900;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.18)}}.map-note{{font-size:13px;color:var(--muted);margin:6px 0 0}}.route-missing{{font-size:12px;color:#b45309;margin-top:4px}}.subtle{{opacity:.75;font-size:13px}}.track-item.is-stale{{opacity:.55}}.live-dot{{display:inline-block;width:8px;height:8px;border-radius:50%;background:#16a34a;margin-right:6px}}</style></head><body>{self.global_nav(event, 'map')}<main class='page'><section class='hero compact'><div><p><a href='/event/{event_id_q}'>← карточка события</a> · <a href='/public/{event_id_q}'>результаты</a></p><div class='eyebrow'>GPS-трансляция и карта дистанций</div><h1>{esc(event['event_name'])}</h1><p class='muted'>Карта показывает GPS-треки участников и схему дистанций по координатам КП. Данные обновляются тихо, без перезагрузки страницы и сброса масштаба карты.</p></div><div class='hero-actions'><button class='button' id='refreshNow' type='button'>Обновить данные</button><button class='button' id='toggleLive' type='button'>Пауза live</button><div class='refresh-box subtle' id='liveStatus'>Live</div></div></section><section class='split'><div class='panel grow'><div class='panel-head'><h2>Карта трансляции</h2><div class='toolbar replay'><button class='button primary' id='playAll'>Replay</button><input type='range' id='timeSlider' min='0' max='0' value='0'><span id='timeLabel' class='muted'>—</span></div></div><div id='live-map' class='map map-large'></div><div id='legend' class='legend'></div><p class='map-note'>Линии дистанций строятся по таблице «Дистанции и порядок прохождения». КП без координат не отображаются до выгрузки постановщиком.</p></div><aside class='panel side'><div class='panel-head'><h2>Дистанции на карте</h2></div><div class='toolbar'><button class='button' id='selectAllCourses'>Все</button><button class='button' id='clearCourses'>Скрыть</button></div><label class='course-check'><input type='checkbox' id='filterTracksByCourse'><span>Показывать участников только выбранных дистанций</span></label><div id='coursePanel' class='course-panel'></div><hr><div class='panel-head'><h2>Участники с GPS</h2><input id='trackFilter' type='search' placeholder='Поиск участника'></div><div id='trackList' class='track-list'></div></aside></section></main><script>
@@ -3731,6 +3883,7 @@ map.on('zoomstart movestart',()=>{{userMovedMap=true;}});
 
 function ts(p){{const v=Date.parse(p.timestamp_device||'');return Number.isFinite(v)?Math.floor(v/1000):null;}}
 function fmt(t){{if(!t)return '—';return new Date(t*1000).toLocaleTimeString();}}
+function h(v){{return String(v??"").replace(/[&<>"']/g,ch=>({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[ch]));}}
 function selectedCourses(){{return new Set(Array.from(routeObjs.values()).filter(r=>r.checkbox.checked).map(r=>r.route.course_id));}}
 
 function recalcTimes(){{
@@ -3754,7 +3907,7 @@ function makeRoute(route){{
   (route.controls||[]).forEach((cp,idx)=>{{
     const label=cp.is_finish?'F':String(idx+1);
     const marker=L.circleMarker([cp.lat,cp.lon],{{radius:9,weight:3,color:color,fillColor:'#fff',fillOpacity:1}});
-    marker.bindPopup(`<strong>${{route.course_name||route.course_id}}</strong><br>${{label}}. КП ${{cp.cp_id}} ${{cp.cp_name||''}}<br>Радиус: ${{cp.radius_m||''}} м`);
+    marker.bindPopup(`<strong>${{h(route.course_name||route.course_id)}}</strong><br>${{h(label)}}. КП ${{h(cp.cp_id)}} ${{h(cp.cp_name)}}<br>Радиус: ${{h(cp.radius_m)}} м`);
     const icon=L.divIcon({{className:'cp-label',html:label,iconSize:null}});
     const lbl=L.marker([cp.lat,cp.lon],{{icon}});
     layers.push(marker,lbl);
@@ -3779,7 +3932,7 @@ function rebuildRoutes(){{
     div.className='course-check';
     const count=(route.controls||[]).length;
     const missing=(route.missing||[]).length;
-    div.innerHTML=`<input type="checkbox" ${{checked?'checked':''}} data-course="${{route.course_id}}" id="${{inputId}}"><span><span class="course-dot" style="background:${{route.color}}"></span> <strong>${{route.course_name||route.course_id}}</strong><br><span class="muted small">${{route.course_id}} · КП на карте: ${{count}}</span>${{missing?`<div class="route-missing">Без координат: ${{route.missing.join(', ')}}</div>`:''}}</span><span class="muted">${{count}}</span>`;
+    div.innerHTML=`<input type="checkbox" ${{checked?'checked':''}} data-course="${{h(route.course_id)}}" id="${{h(inputId)}}"><span><span class="course-dot" style="background:${{route.color}}"></span> <strong>${{h(route.course_name||route.course_id)}}</strong><br><span class="muted small">${{h(route.course_id)}} · КП на карте: ${{count}}</span>${{missing?`<div class="route-missing">Без координат: ${{h(route.missing.join(', '))}}</div>`:''}}</span><span class="muted">${{count}}</span>`;
     coursePanel.appendChild(div);
     const checkbox=div.querySelector('input');
     checkbox.addEventListener('change',()=>{{if(checkbox.checked)group.addTo(routesGroup);else routesGroup.removeLayer(group); applyCourseTrackFilter(); if(!userMovedMap) fitVisible();}});
@@ -3819,7 +3972,7 @@ function upsertParticipant(item){{
   o.active.setStyle({{color:color}});
   o.marker.setStyle({{color:color,fillColor:color}});
   o.full.setLatLngs(latlngs);
-  if(latlngs.length) o.marker.bindPopup(`<strong>${{item.name}}</strong><br>№ ${{item.bib_number||''}} • ${{item.course_id||''}}<br>Точек: ${{item.track.length}}`);
+  if(latlngs.length) o.marker.bindPopup(`<strong>${{h(item.name)}}</strong><br>№ ${{h(item.bib_number)}} • ${{h(item.course_id)}}<br>Точек: ${{item.track.length}}`);
 }}
 
 function renderParticipants(){{
@@ -3872,7 +4025,7 @@ function renderAll(first=false){{
   rebuildRoutes();
   renderParticipants();
   recalcTimes();
-  document.getElementById('legend').innerHTML=Object.entries(courseColors).map(([c,col])=>`<span class='legend-item'><i style='background:${{col}}'></i>${{c}}</span>`).join('');
+  document.getElementById('legend').innerHTML=Object.entries(courseColors).map(([c,col])=>`<span class='legend-item'><i style='background:${{col}}'></i>${{h(c)}}</span>`).join('');
   if(first && (all.getLayers().length||routesGroup.getLayers().length)){{fitVisible();}}
   if(first && !all.getLayers().length && !routesGroup.getLayers().length){{map.setView([56.01,92.85],11);}}
 }}
@@ -3936,7 +4089,7 @@ setInterval(()=>refreshData(false),10000);
         course_controls = get_course_controls(db, event_id, str(p.get("course_id") or ""))
         name_text = (str(p.get("last_name") or "") + " " + str(p.get("first_name") or "") + " " + str(p.get("middle_name") or "")).strip()
         name = esc(name_text)
-        pts_json = json.dumps(track, ensure_ascii=False)
+        pts_json = json_for_script(track)
         mark_by_cp: Dict[str, Dict[str, Any]] = {}
         for m in marks:
             mark_by_cp.setdefault(str(m.get("cp_id") or ""), m)
@@ -4223,7 +4376,7 @@ h2{font-size:20px!important}
         token = query.get("token", [""])[0]
         event, allowed_stage = self.require_timing_access(db, event_id, token)
         bundle = self.timing_bundle(db, event_id, allowed_stage.get("stage_id") if allowed_stage else None)
-        data_json = json.dumps(bundle, ensure_ascii=False)
+        data_json = json_for_script(bundle)
         token_q = urllib.parse.quote(token)
         html_doc = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><meta http-equiv='Cache-Control' content='no-store'><meta http-equiv='Pragma' content='no-cache'>
 <title>Тайминг — {esc(event['event_name'])}</title>
@@ -4294,6 +4447,7 @@ const queueKey='mobilemarking_stage_queue_'+DATA.event.event_id;
 let queue=JSON.parse(localStorage.getItem(queueKey)||'[]');
 let offset=0;
 
+function h(v){{return String(v??"").replace(/[&<>"']/g,ch=>({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[ch]));}}
 function iso(d){{return new Date(d).toISOString();}}
 async function syncTime(){{try{{const r=await fetch('/api/time',{{cache:'no-store'}});const j=await r.json();offset=j.server_time_epoch_ms-Date.now();}}catch(e){{offset=0;}}}}
 function trustedNow(){{return new Date(Date.now()+offset);}}
@@ -4351,7 +4505,7 @@ function renderRecent(){{
     const name=participantName(p)||'Участник';
     const st=DATA.stages.find(x=>x.stage_id===r.stage_id)||{{}};
     const time=(r.finish_time||r.timestamp_device||'').replace('T',' ').replace('Z','');
-    return `<div class='recent-item'><div class='bib'>${{r.bib_number}}</div><div><b>${{name}}</b><span>${{(st.stage_code||'')+' '+(st.stage_name||'')}} · ${{time}}</span></div><div class='status'>${{r.status||'OK'}}</div></div>`;
+    return `<div class='recent-item'><div class='bib'>${{h(r.bib_number)}}</div><div><b>${{h(name)}}</b><span>${{h((st.stage_code||'')+' '+(st.stage_name||''))}} · ${{h(time)}}</span></div><div class='status'>${{h(r.status||'OK')}}</div></div>`;
   }}).join('');
   document.getElementById('recentList').innerHTML=rows||"<div class='muted-small'>Записей пока нет</div>";
 }}
@@ -5128,9 +5282,9 @@ window.addEventListener('online',()=>syncQueue(false));
         html_parts: List[str] = [self.admin_header()]
         html_parts.append("<div class='layout'>")
         html_parts.append("<aside class='sidebar'>")
-        html_parts.append("<h2>Соревнования</h2>")
-        html_parts.append("<p><a class='event-link' href='/admin/account'>Профиль / логин / пароль</a><a class='event-link' href='/' target='_blank'>Главная</a><a class='event-link' href='/logout'>Выйти</a></p>")
-        html_parts.append("<form method='post' action='/admin/action' class='card compact'>")
+        html_parts.append("<h2>Мои мероприятия</h2>")
+        html_parts.append("<details class='card compact sidebar-create'><summary>+ Создать мероприятие</summary>")
+        html_parts.append("<form method='post' action='/admin/action'>")
         html_parts.append("<input type='hidden' name='action' value='create_event'>")
         html_parts.append(f"<label>Название<input name='event_name' value='Тестовая тренировка'></label><label>Дата старта<input name='start_date' type='date'></label><label>Место проведения<input name='location' placeholder='город / район'></label><label>Тип мероприятия{event_type_select_html('event_type','Ориентирование')}</label><label>Видимость<select name='visibility'><option value='PUBLIC'>Публичное</option><option value='PRIVATE'>Скрытое</option></select></label>")
         html_parts.append("<label>Режим старта<select name='start_mode'><option value='SELF_START'>Самостарт</option><option value='PROTOCOL_START'>Старт по протоколу</option></select></label>")
@@ -5140,7 +5294,7 @@ window.addEventListener('online',()=>syncQueue(false));
         html_parts.append("<input type='hidden' name='min_mark_interval_sec' value='10'>")
         html_parts.append("<input type='hidden' name='max_gps_accuracy_m' value='100'>")
         html_parts.append("<button class='primary' type='submit'>Создать соревнование</button>")
-        html_parts.append("</form>")
+        html_parts.append("</form></details>")
         html_parts.append("<div class='event-list'>")
         for e in events:
             active = " active" if e["event_id"] == selected_id else ""
@@ -5150,8 +5304,8 @@ window.addEventListener('online',()=>syncQueue(false));
             )
         html_parts.append("</div></aside>")
         html_parts.append("<main class='content'>")
-        html_parts.append("<h1>Кабинет организатора</h1>")
-        html_parts.append(f"<p class='muted'>Вы вошли как <b>{esc(org.get('display_name'))}</b> ({esc(org.get('email'))}). <a href='/logout'>Выйти</a></p>")
+        html_parts.append("<div class='workspace-head'><div><h1>Рабочий стол организатора</h1><p class='muted'>Подготовка старта, участники, дистанции и результаты — в одном месте.</p></div>")
+        html_parts.append(f"<div class='workspace-user'><a href='/admin/account'>{esc(org.get('display_name'))}</a><a href='/logout'>Выйти</a></div></div>")
         html_parts.append("")
         if org.get("is_admin"):
             html_parts.extend(self.admin_organizer_requests_section(db))
@@ -5218,7 +5372,7 @@ window.addEventListener('online',()=>syncQueue(false));
         out.append(f"<div><b>{stats['cps']}</b><span>КП</span></div>")
         out.append(f"<div><b>{stats['courses']}</b><span>дистанций</span></div>")
         out.append(f"<div><b>{stats['stages']}</b><span>этапов</span></div>")
-        out.append(f"<div><b>{stats['marks']}</b></div>")
+        out.append(f"<div><b>{stats['marks']}</b><span>отметок</span></div>")
         out.append(f"<div class='{'warn' if stats['suspicious'] else ''}'><b>{stats['suspicious']}</b><span>спорных</span></div>")
         out.append(f"<div><b>{stats['gps_active']}</b><span>GPS активных</span></div>")
         out.append("</div></div>")
@@ -5827,7 +5981,9 @@ function prepareBulkParticipantsDelete(){
 <style>
 :root{--bg:#f5f7fb;--card:#fff;--text:#172033;--muted:#68758a;--line:#dfe5ef;--primary:#2563eb;--danger:#dc2626;--warn:#f59e0b;--ok:#16a34a}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Arial,Helvetica,sans-serif;font-size:15px}.layout{display:grid;grid-template-columns:320px 1fr;min-height:100vh}.sidebar{background:#111827;color:white;padding:22px;position:sticky;top:0;height:100vh;overflow:auto}.sidebar h2{margin-top:0}.content{padding:28px;max-width:1300px}.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px;margin:0 0 18px;box-shadow:0 8px 24px rgba(15,23,42,.06)}.module-card{scroll-margin-top:18px}.section-nav{position:sticky;top:0;z-index:20;background:rgba(245,247,251,.94);backdrop-filter:blur(10px);border:1px solid var(--line);border-radius:18px;padding:12px;margin:0 0 18px;box-shadow:0 8px 22px rgba(15,23,42,.05)}.section-nav-title{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);font-weight:900;margin:0 0 8px}.section-nav-links{display:flex;gap:8px;flex-wrap:wrap}.section-nav a,.section-nav button{display:inline-flex;align-items:center;gap:6px;padding:9px 12px;border:1px solid var(--line);border-radius:999px;background:#fff;color:#1e3a8a;text-decoration:none;font-weight:800;cursor:pointer}.section-nav button.active{background:var(--primary);color:#fff;border-color:var(--primary)}.tab-panel{display:none}.tab-panel.active{display:block}.readiness-grid{display:grid;grid-template-columns:repeat(4,minmax(180px,1fr));gap:10px;margin:16px 0}.ready-card{border-radius:14px;padding:12px;font-weight:800}.ready-card.ok{background:#dcfce7;color:#166534}.ready-card.warn{background:#fef3c7;color:#92400e}.readiness-list{display:grid;gap:8px;margin:12px 0}.ready-line{display:grid;grid-template-columns:1.1fr 1.4fr auto;gap:10px;align-items:center;border:1px solid var(--line);border-radius:14px;padding:10px;background:#fff}.ready-line.ok{border-color:#bbf7d0}.ready-line.warn{border-color:#fde68a;background:#fffbeb}.ready-line span{color:var(--muted)}.mini{padding:6px 9px;border-radius:999px;border:1px solid var(--line);background:#fff;color:#1e3a8a;font-weight:800;cursor:pointer}.ready-card.warn{background:#fef3c7;color:#92400e}.quick-grid{display:grid;grid-template-columns:repeat(3,minmax(160px,1fr));gap:10px;margin-top:14px}.quick-action{display:block;text-align:center;border:1px solid var(--line);border-radius:16px;background:#fff;padding:14px;text-decoration:none;color:#1e3a8a;font-weight:900}.subnav{display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:#f8fafc;border:1px solid var(--line);border-radius:14px;padding:10px;margin:0 0 14px}.subnav span{font-weight:900;color:var(--muted);font-size:12px}.subnav a{background:#eef4ff;color:#1e3a8a;text-decoration:none;border-radius:999px;padding:7px 10px;font-weight:800}.module-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin:0 0 14px}.module-head h2{margin:0}.module-desc{margin:6px 0 0;color:var(--muted);max-width:760px}.group-chips{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 14px}.group-chip{background:#eef4ff;border:1px solid #dbeafe;border-radius:999px;padding:7px 10px;font-weight:800;color:#1e3a8a}.group-chip span{color:var(--muted);font-weight:700}.compact{padding:14px}.event-list{display:flex;flex-direction:column;gap:10px}.event-link{display:block;color:white;text-decoration:none;border:1px solid rgba(255,255,255,.14);padding:12px;border-radius:14px;background:rgba(255,255,255,.06)}.event-link.active{background:#2563eb}.event-link span{display:block;color:#cbd5e1;font-size:12px;margin-top:4px}.hero{display:flex;justify-content:space-between;align-items:center;gap:20px}.stats{display:grid;grid-template-columns:repeat(4,120px);gap:10px}.stats div{border:1px solid var(--line);border-radius:14px;padding:12px;text-align:center}.stats b{display:block;font-size:24px}.stats span{color:var(--muted);font-size:12px}.stats .warn b{color:var(--warn)}label{display:flex;flex-direction:column;gap:6px;font-weight:700;color:#334155}input,select,textarea{width:100%;border:1px solid var(--line);border-radius:12px;padding:10px;font:inherit;background:white}textarea{min-height:110px;font-family:Consolas,monospace;font-size:13px}.small-ta{min-height:70px;max-width:340px}.grid-form{display:grid;grid-template-columns:repeat(3,minmax(180px,1fr));gap:14px}.form-actions{grid-column:1/-1;display:flex;gap:10px}.toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}.inline-form{display:inline-flex;gap:8px;align-items:center;margin:0}button,.button{border:0;border-radius:12px;padding:10px 14px;background:#e5e7eb;color:#111827;text-decoration:none;cursor:pointer;font-weight:700;display:inline-block}button.primary,.button.primary{background:var(--primary);color:white}button.danger,.button.danger{background:var(--danger);color:white}.muted{color:var(--muted)}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:14px}table{border-collapse:collapse;width:100%;background:white}th,td{border-bottom:1px solid var(--line);padding:9px;text-align:left;vertical-align:top}th{background:#f1f5f9;font-size:13px}code{background:#eef2ff;padding:2px 5px;border-radius:6px}.badge{display:inline-block;padding:4px 8px;border-radius:999px;font-weight:700;font-size:12px}.badge.ok{background:#dcfce7;color:#166534}.badge.warn{background:#fef3c7;color:#92400e}.checkbox{justify-content:center}.checkbox input{width:auto}details{border:1px dashed var(--line);border-radius:14px;padding:12px;margin:12px 0}summary{cursor:pointer;font-weight:700}.program-block{border:1px solid var(--line);border-radius:14px;padding:12px;margin:10px 0;background:#f8fafc}.course-chips{display:flex;gap:8px;flex-wrap:wrap}.course-chip{display:grid;gap:2px;border:1px solid var(--line);background:#fff;border-radius:999px;padding:8px 12px}.course-chip b{color:#1d4ed8}.course-chip small{color:var(--muted)}.course-card{border:1px solid var(--line);border-radius:16px;padding:14px;margin:12px 0;background:#fbfdff}.course-card h3{margin:0 0 6px}.admin-topnav{display:flex;justify-content:space-between;align-items:center;gap:12px;background:#0f172a;color:#fff;padding:12px 22px;border-bottom:1px solid rgba(255,255,255,.12)}.admin-brand{color:#fff;text-decoration:none;font-weight:900}.admin-topnav nav{display:flex;gap:10px;flex-wrap:wrap}.admin-topnav a{color:#fff;text-decoration:none;background:rgba(255,255,255,.10);padding:8px 12px;border-radius:10px}.admin-topnav a:hover{background:rgba(255,255,255,.18)}@media(max-width:980px){.layout{grid-template-columns:1fr}.sidebar{position:static;height:auto;padding:14px}.content{padding:12px}.grid-form{grid-template-columns:1fr}.hero{display:block}.stats{grid-template-columns:repeat(2,1fr);margin-top:14px}.readiness-grid,.quick-grid{grid-template-columns:1fr}.section-nav{position:static;border-radius:14px;overflow:auto}.section-nav-links{display:flex;flex-wrap:nowrap;overflow-x:auto;padding-bottom:4px}.section-nav a,.section-nav button{white-space:nowrap}.admin-topnav{display:block;padding:12px}.admin-topnav nav{margin-top:10px;overflow-x:auto;flex-wrap:nowrap}.card{border-radius:14px;padding:14px}.table-wrap{max-width:100%;overflow-x:auto}th,td{font-size:13px;padding:7px}.toolbar{align-items:stretch}.toolbar .button,.toolbar button,.toolbar form{width:100%}.inline-form{display:flex;flex-wrap:wrap;width:100%}input,select,textarea{font-size:16px}}
-</style></head><body><header class='admin-topnav'><a class='admin-brand' href='/'>Мобильная отметка Mobile</a><nav><a href='/admin'>Кабинет</a><a href='/'>Главная</a><a href='/participant'>PWA</a><a href='/logout'>Выйти</a></nav></header>
+</style><style>
+.admin-topnav{position:sticky;top:0;z-index:100}.admin-brand{font-size:18px}.layout{grid-template-columns:280px minmax(0,1fr)}.sidebar{background:linear-gradient(180deg,#0f172a,#172554);padding:18px}.sidebar h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:#94a3b8}.sidebar .card{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.12);box-shadow:none}.sidebar label{color:#dbeafe}.sidebar input,.sidebar select{background:#fff}.event-link{transition:background .15s ease,border-color .15s ease}.event-link:hover{background:rgba(255,255,255,.12);text-decoration:none}.event-link.active{box-shadow:0 8px 24px rgba(37,99,235,.32)}.content{max-width:1500px;width:100%}.workspace-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:18px}.workspace-head h1{margin:0 0 6px}.workspace-user{display:flex;gap:8px;flex-wrap:wrap}.workspace-user a{background:#fff;border:1px solid var(--line);border-radius:999px;padding:8px 12px;text-decoration:none}.sidebar-create summary{cursor:pointer;color:#fff;font-weight:900;padding:4px 0}.sidebar-create[open] summary{margin-bottom:14px}.section-nav{top:66px}.tab-panel>.card:first-child{border-top:4px solid var(--primary)}@media(max-width:980px){.admin-topnav{position:static}.workspace-head{display:block}.workspace-user{margin-top:12px}.sidebar-create:not([open]){padding:12px}.section-nav{top:0}}
+</style></head><body><header class='admin-topnav'><a class='admin-brand' href='/'>Мобильная отметка</a><nav><a href='/admin'>Рабочий стол</a><a href='/'>Публичная страница</a><a href='/participant'>Экран участника</a><a href='/logout'>Выйти</a></nav></header>
         """
 
     def admin_footer(self) -> str:
