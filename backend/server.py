@@ -1630,9 +1630,18 @@ class Handler(BaseHTTPRequestHandler):
     def team_dashboard_page(self, db: sqlite3.Connection, query: Dict[str, List[str]], rep: Dict[str, Any]) -> None:
         events = rows_to_dicts(db.execute("SELECT event_id,event_name,start_date,location,event_type FROM events WHERE COALESCE(visibility,'PUBLIC')='PUBLIC' ORDER BY COALESCE(NULLIF(start_date,''), created_at) DESC LIMIT 200").fetchall())
         entries = rows_to_dicts(db.execute("SELECT te.*, e.event_name FROM team_entries te JOIN events e ON e.event_id=te.event_id WHERE te.representative_id=? ORDER BY te.created_at DESC LIMIT 100", (rep["representative_id"],)).fetchall())
-        event_rows = ''.join([f"<tr><td><a href='/team/event/{urllib.parse.quote(e['event_id'])}'>{esc(e['event_name'])}</a></td><td>{esc(e.get('start_date') or '—')}</td><td>{esc(e.get('location') or '—')}</td><td>{esc(e.get('event_type') or '')}</td><td><a class='button' href='/team/event/{urllib.parse.quote(e['event_id'])}'>Подать заявку</a></td></tr>" for e in events])
-        entry_rows = ''.join([f"<tr><td>{esc(e['event_name'])}</td><td>№ {e.get('bib_number') or '—'}</td><td>{esc(e['last_name'])} {esc(e['first_name'])}</td><td>{esc(e.get('group_name') or '')}</td><td>{esc(e.get('status') or '')}</td></tr>" for e in entries]) or "<tr><td colspan='5' class='muted'>Заявок пока нет</td></tr>"
-        html_doc = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Кабинет команды</title>{self.site_css()}<style>.team-welcome{{display:flex;justify-content:space-between;align-items:flex-start;gap:18px;background:linear-gradient(135deg,#17355f,#2563eb);color:#fff}}.team-welcome .muted{{color:#dbeafe}}.team-counts{{display:flex;gap:10px;flex-wrap:wrap}}.team-count{{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.2);border-radius:14px;padding:10px 14px}}.team-count b{{display:block;font-size:24px}}@media(max-width:700px){{.team-welcome{{display:block}}.team-counts{{margin-top:14px}}}}</style></head><body><main class='site'><header class='topbar'><a class='brand' href='/'>Мобильная отметка</a><nav class='nav'><a class='button' href='/'>Найти мероприятие</a><a class='button' href='/team/logout'>Выйти</a></nav></header><section class='panel team-welcome'><div><div class='eyebrow'>Представителю команды</div><h1>Заявки команды</h1><p><strong>{esc(rep.get('team_name') or rep.get('full_name'))}</strong><br><span class='muted'>{esc(rep.get('full_name'))} · {esc(rep.get('email'))}</span></p></div><div class='team-counts'><div class='team-count'><b>{len(entries)}</b><span>подано заявок</span></div><div class='team-count'><b>{len(events)}</b><span>доступно стартов</span></div></div></section><section class='panel'><div class='panel-head'><h2>Подать новую заявку</h2><span class='muted'>Выберите мероприятие и добавьте участников</span></div><div class='table-wrap'><table><thead><tr><th>Мероприятие</th><th>Дата</th><th>Место</th><th>Тип</th><th></th></tr></thead><tbody>{event_rows}</tbody></table></div></section><section class='panel'><div class='panel-head'><h2>Уже поданные заявки</h2><span class='muted'>Статус и присвоенные номера</span></div><div class='table-wrap'><table><thead><tr><th>Мероприятие</th><th>Номер</th><th>Участник</th><th>Группа</th><th>Статус</th></tr></thead><tbody>{entry_rows}</tbody></table></div></section></main></body></html>"""
+        counts: Dict[str, int] = {}
+        for entry in entries:
+            key = str(entry.get("event_id") or "")
+            counts[key] = counts.get(key, 0) + 1
+        event_cards = []
+        for event in events:
+            event_id = str(event["event_id"])
+            count = counts.get(event_id, 0)
+            action = "Продолжить заявку" if count else "Добавить участников"
+            event_cards.append(f"<article class='team-event' data-search='{esc((str(event.get('event_name') or '') + ' ' + str(event.get('location') or '')).lower())}'><div><span class='event-date'>{esc(event.get('start_date') or 'Дата уточняется')}</span><h3>{esc(event['event_name'])}</h3><p>{esc(event.get('location') or 'Место не указано')} · {esc(event.get('event_type') or 'Соревнование')}</p></div><div class='event-card-foot'><span class='entry-count {'active' if count else ''}'>{count} участн.</span><a class='button primary' href='/team/event/{urllib.parse.quote(event_id)}'>{action}</a></div></article>")
+        event_cards_html = "".join(event_cards) or "<div class='empty-state'>Открытых мероприятий пока нет.</div>"
+        html_doc = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Кабинет команды</title>{self.site_css()}<style>.team-welcome{{display:flex;justify-content:space-between;align-items:flex-start;gap:18px;background:linear-gradient(135deg,#17355f,#2563eb);color:#fff}}.team-welcome .muted{{color:#dbeafe}}.team-counts{{display:flex;gap:10px;flex-wrap:wrap}}.team-count{{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.2);border-radius:14px;padding:10px 14px}}.team-count b{{display:block;font-size:24px}}.team-events{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}}.team-event{{display:flex;flex-direction:column;justify-content:space-between;gap:18px;border:1px solid #dce5f0;border-radius:18px;padding:18px;background:#fff}}.team-event h3{{margin:7px 0}}.team-event p{{margin:0;color:#68758a}}.event-date{{font-size:12px;font-weight:900;color:#2563eb}}.event-card-foot{{display:flex;align-items:center;justify-content:space-between;gap:10px}}.entry-count{{padding:7px 10px;border-radius:999px;background:#f1f5f9;color:#64748b;font-weight:800;font-size:12px}}.entry-count.active{{background:#dcfce7;color:#166534}}.event-search{{max-width:440px}}@media(max-width:700px){{.team-welcome{{display:block}}.team-counts{{margin-top:14px}}.team-events{{grid-template-columns:1fr}}.event-card-foot{{align-items:stretch;flex-direction:column}}}}</style></head><body><main class='site'><header class='topbar'><a class='brand' href='/'>Мобильная отметка</a><nav class='nav'><a class='button' href='/'>Все мероприятия</a><a class='button' href='/team/logout'>Выйти</a></nav></header><section class='panel team-welcome'><div><div class='eyebrow'>Кабинет представителя</div><h1>{esc(rep.get('team_name') or 'Моя команда')}</h1><p class='muted'>{esc(rep.get('full_name'))} · {esc(rep.get('email'))}</p></div><div class='team-counts'><div class='team-count'><b>{len(entries)}</b><span>участников заявлено</span></div><div class='team-count'><b>{len(counts)}</b><span>мероприятий</span></div></div></section><section class='panel'><div class='panel-head'><div><h2>Мероприятия</h2><span class='muted'>Откройте старт, чтобы собрать или проверить заявку команды</span></div><input id='eventSearch' class='event-search' type='search' placeholder='Название или место'></div><div class='team-events' id='teamEvents'>{event_cards_html}</div></section></main><script>const search=document.getElementById('eventSearch');if(search)search.addEventListener('input',()=>{{const q=search.value.trim().toLowerCase();document.querySelectorAll('.team-event').forEach(card=>card.style.display=!q||card.dataset.search.includes(q)?'':'none')}});</script></body></html>"""
         self.send_text(html_doc, 200, "text/html; charset=utf-8")
 
     def team_event_entry_page(self, db: sqlite3.Connection, event_id: str, rep: Dict[str, Any], query: Dict[str, List[str]]) -> None:
@@ -1642,8 +1651,18 @@ class Handler(BaseHTTPRequestHandler):
         courses = rows_to_dicts(db.execute("SELECT course_id,course_name FROM courses WHERE event_id=? ORDER BY course_id", (event_id,)).fetchall())
         course_opts = "<option value=''>Не выбрана</option>" + ''.join([f"<option value='{esc(c['course_id'])}'>{esc(c.get('course_name') or c['course_id'])}</option>" for c in courses])
         entries = rows_to_dicts(db.execute("SELECT * FROM team_entries WHERE event_id=? AND representative_id=? ORDER BY created_at DESC", (event_id, rep["representative_id"])).fetchall())
-        entry_rows = ''.join([f"<tr><td>№ {e.get('bib_number') or '—'}</td><td>{esc(e['last_name'])} {esc(e['first_name'])} {esc(e.get('middle_name') or '')}</td><td>{esc(e.get('birth_year') or e.get('birth_date') or '')}</td><td>{esc(e.get('gender') or '')}</td><td>{esc(e.get('group_name') or '')}</td><td>{esc(e.get('status') or '')}</td></tr>" for e in entries]) or "<tr><td colspan='6' class='muted'>От вашей команды заявок пока нет</td></tr>"
-        html_doc = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Заявка — {esc(event['event_name'])}</title>{self.site_css()}</head><body><main class='site'><header class='topbar'><a class='brand' href='/'>Мобильная отметка</a><nav class='nav'><a class='button' href='/team'>Кабинет представителя</a><a class='button' href='/event/{urllib.parse.quote(event_id)}'>Карточка события</a><a class='button' href='/team/logout'>Выйти</a></nav></header><section class='panel'><h1>Заявка на мероприятие</h1><p><strong>{esc(event['event_name'])}</strong><br><span class='muted'>{esc(event.get('start_date') or '')} · {esc(event.get('location') or '')}</span></p></section><section class='panel'><h2>Добавить одного участника</h2><form method='post' action='/team/action' class='grid-form'><input type='hidden' name='action' value='add_participant'><input type='hidden' name='tab' value='participants-module'><input type='hidden' name='event_id' value='{esc(event_id)}'><label>Фамилия<input name='last_name' required></label><label>Имя<input name='first_name' required></label><label>Отчество<input name='middle_name'></label><label>Год рождения<input name='birth_year'></label><label>Пол<select name='gender'><option value=''>—</option><option value='M'>М</option><option value='F'>Ж</option></select></label><label>Группа<input name='group_name'></label><label>Дистанция<select name='course_id'>{course_opts}</select></label><label>Квалификация<input name='qualification'></label><label>Чип<input name='chip_number'></label><div class='form-actions'><button class='primary'>Добавить в заявку</button></div></form></section><section class='panel'><h2>Добавить список команды</h2><p class='muted'>Одна строка — один участник. Формат: Фамилия; Имя; Отчество; год; пол; группа; дистанция; квалификация; чип</p><form method='post' action='/team/action'><input type='hidden' name='action' value='add_bulk'><input type='hidden' name='event_id' value='{esc(event_id)}'><textarea name='bulk' placeholder='Иванов; Иван; Сергеевич; 2010; M; М14; course_m14; 2; 12345'></textarea><p><button class='primary'>Загрузить список</button></p></form></section><section class='panel'><h2>Заявка вашей команды</h2><div class='table-wrap'><table><thead><tr><th>Номер</th><th>ФИО</th><th>Год</th><th>Пол</th><th>Группа</th><th>Статус</th></tr></thead><tbody>{entry_rows}</tbody></table></div></section></main></body></html>"""
+        incomplete = sum(1 for entry in entries if not entry.get("group_name") or not entry.get("course_id"))
+        readiness = f"<div class='entry-warning'>{incomplete} участн. требуют проверки: укажите группу и дистанцию.</div>" if incomplete else ("<div class='entry-ready'>✓ Состав заполнен: у всех указаны группа и дистанция.</div>" if entries else "")
+        entry_rows = []
+        for entry in entries:
+            delete_form = f"<form method='post' action='/team/action' onsubmit=\"return confirm('Удалить участника из заявки?')\"><input type='hidden' name='action' value='delete_entry'><input type='hidden' name='event_id' value='{esc(event_id)}'><input type='hidden' name='entry_id' value='{esc(entry['entry_id'])}'><button class='danger' type='submit'>Удалить</button></form>"
+            edit_courses = "<option value=''>Не выбрана</option>" + "".join([f"<option value='{esc(c['course_id'])}'{' selected' if c['course_id'] == entry.get('course_id') else ''}>{esc(c.get('course_name') or c['course_id'])}</option>" for c in courses])
+            gender = str(entry.get("gender") or "")
+            edit_form = f"<details class='entry-edit'><summary>Изменить</summary><form method='post' action='/team/action' class='edit-grid'><input type='hidden' name='action' value='update_entry'><input type='hidden' name='event_id' value='{esc(event_id)}'><input type='hidden' name='entry_id' value='{esc(entry['entry_id'])}'><label>Фамилия<input name='last_name' required value='{esc(entry['last_name'])}'></label><label>Имя<input name='first_name' required value='{esc(entry['first_name'])}'></label><label>Отчество<input name='middle_name' value='{esc(entry.get('middle_name') or '')}'></label><label>Год<input name='birth_year' value='{esc(entry.get('birth_year') or '')}'></label><label>Пол<select name='gender'><option value=''{' selected' if not gender else ''}>—</option><option value='M'{' selected' if gender == 'M' else ''}>М</option><option value='F'{' selected' if gender == 'F' else ''}>Ж</option></select></label><label>Группа<input name='group_name' value='{esc(entry.get('group_name') or '')}'></label><label>Дистанция<select name='course_id'>{edit_courses}</select></label><label>Квалификация<input name='qualification' value='{esc(entry.get('qualification') or '')}'></label><label>Чип<input name='chip_number' value='{esc(entry.get('chip_number') or '')}'></label><button class='primary' type='submit'>Сохранить</button></form></details>"
+            entry_rows.append(f"<tr><td><b>№ {entry.get('bib_number') or '—'}</b></td><td>{esc(entry['last_name'])} {esc(entry['first_name'])} {esc(entry.get('middle_name') or '')}<small>{esc(entry.get('qualification') or '')}</small></td><td>{esc(entry.get('birth_year') or entry.get('birth_date') or '—')} · {esc(entry.get('gender') or '—')}</td><td>{esc(entry.get('group_name') or '—')}<small>{esc(entry.get('course_id') or 'Дистанция не выбрана')}</small></td><td><span class='status-pill'>Заявлен</span></td><td><div class='entry-actions'>{edit_form}{delete_form}</div></td></tr>")
+        readiness_row = f"<tr><td colspan='6' style='background:#fff7ed;color:#9a3412;font-weight:800'>{readiness}</td></tr>" if readiness else ""
+        entry_rows_html = readiness_row + ("".join(entry_rows) or "<tr><td colspan='6' class='muted'>Состав пока пуст. Добавьте первого участника выше.</td></tr>")
+        html_doc = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Заявка — {esc(event['event_name'])}</title>{self.site_css()}<style>.entry-hero{{background:linear-gradient(135deg,#eff6ff,#fff);border-color:#bfdbfe}}.entry-hero h1{{margin-bottom:8px}}.entry-stats{{display:flex;gap:9px;flex-wrap:wrap;margin-top:15px}}.entry-stats span,.status-pill{{background:#dcfce7;color:#166534;padding:7px 10px;border-radius:999px;font-weight:900;font-size:12px}}.entry-tools{{display:grid;grid-template-columns:1.5fr 1fr;gap:16px;align-items:start}}.entry-tools details{{border:1px solid #dce5f0;border-radius:16px;padding:14px}}.entry-tools summary{{font-weight:900;cursor:pointer}}table small{{display:block;color:#68758a;margin-top:4px}}@media(max-width:800px){{.entry-tools{{grid-template-columns:1fr}}}}</style></head><body><main class='site'><header class='topbar'><a class='brand' href='/team'>Моя команда</a><nav class='nav'><a class='button' href='/team'>К мероприятиям</a><a class='button' href='/event/{urllib.parse.quote(event_id)}'>О событии</a><a class='button' href='/team/logout'>Выйти</a></nav></header><section class='panel entry-hero'><div class='eyebrow'>Заявка команды</div><h1>{esc(event['event_name'])}</h1><p class='muted'>{esc(event.get('start_date') or 'Дата уточняется')} · {esc(event.get('location') or 'Место уточняется')}</p><div class='entry-stats'><span>{len(entries)} участников в составе</span><span>{len(courses)} дистанций доступно</span></div></section><section class='panel'><div class='panel-head'><div><h2>Добавить участников</h2><span class='muted'>Поля можно заполнять постепенно, обязательны только фамилия и имя</span></div></div><div class='entry-tools'><details open><summary>Добавить одного участника</summary><form method='post' action='/team/action' class='grid-form'><input type='hidden' name='action' value='add_participant'><input type='hidden' name='event_id' value='{esc(event_id)}'><label>Фамилия<input name='last_name' required autocomplete='family-name'></label><label>Имя<input name='first_name' required autocomplete='given-name'></label><label>Отчество<input name='middle_name'></label><label>Год рождения<input name='birth_year' inputmode='numeric'></label><label>Пол<select name='gender'><option value=''>Не указан</option><option value='M'>Мужской</option><option value='F'>Женский</option></select></label><label>Группа<input name='group_name'></label><label>Дистанция<select name='course_id'>{course_opts}</select></label><label>Квалификация<input name='qualification'></label><label>Чип<input name='chip_number' inputmode='numeric'></label><div class='form-actions'><button class='primary'>Добавить участника</button></div></form></details><details><summary>Загрузить список команды</summary><p class='muted'>Одна строка — один участник: Фамилия; Имя; Отчество; год; пол; группа; дистанция; квалификация; чип</p><form method='post' action='/team/action'><input type='hidden' name='action' value='add_bulk'><input type='hidden' name='event_id' value='{esc(event_id)}'><textarea name='bulk' placeholder='Иванов; Иван; Сергеевич; 2010; M; М14; course_m14; 2; 12345'></textarea><p><button class='primary'>Добавить весь список</button></p></form></details></div></section><section class='panel'><div class='panel-head'><div><h2>Состав команды</h2><span class='muted'>Проверьте ФИО, группу и дистанцию до закрытия регистрации</span></div><input id='entrySearch' type='search' placeholder='Найти участника'></div><div class='table-wrap'><table id='entryTable'><thead><tr><th>Номер</th><th>Участник</th><th>Год / пол</th><th>Группа / дистанция</th><th>Статус</th><th></th></tr></thead><tbody>{entry_rows_html}</tbody></table></div></section></main><script>const q=document.getElementById('entrySearch');if(q)q.addEventListener('input',()=>{{const s=q.value.toLowerCase().trim();document.querySelectorAll('#entryTable tbody tr').forEach(row=>row.style.display=!s||row.textContent.toLowerCase().includes(s)?'':'none')}});</script></body></html>"""
         self.send_text(html_doc, 200, "text/html; charset=utf-8")
 
     def next_bib_number(self, db: sqlite3.Connection, event_id: str) -> int:
@@ -1727,6 +1746,58 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 if data["last_name"] and data["first_name"]:
                     self.add_team_entry_participant(db, event_id, rep, data)
+            return "/team/event/" + urllib.parse.quote(event_id)
+        if action == "update_entry":
+            entry_id = form.get("entry_id") or ""
+            entry = db.execute(
+                "SELECT participant_id FROM team_entries WHERE entry_id=? AND event_id=? AND representative_id=?",
+                (entry_id, event_id, rep["representative_id"]),
+            ).fetchone()
+            if not entry:
+                raise HttpError(404, "ENTRY_NOT_FOUND", "Участник заявки не найден")
+            last_name = (form.get("last_name") or "").strip()
+            first_name = (form.get("first_name") or "").strip()
+            if not last_name or not first_name:
+                raise HttpError(400, "BAD_PARTICIPANT", "Участнику нужны фамилия и имя")
+            course_id = (form.get("course_id") or "").strip()
+            if course_id and not db.execute("SELECT 1 FROM courses WHERE event_id=? AND course_id=?", (event_id, course_id)).fetchone():
+                raise HttpError(400, "BAD_COURSE", "Выбранная дистанция не существует")
+            participant_id = str(entry["participant_id"] or "")
+            activity = db.execute(
+                "SELECT EXISTS(SELECT 1 FROM marks WHERE event_id=? AND participant_id=?) OR EXISTS(SELECT 1 FROM track_points WHERE event_id=? AND participant_id=?) AS active",
+                (event_id, participant_id, event_id, participant_id),
+            ).fetchone()["active"]
+            if activity:
+                raise HttpError(409, "PARTICIPANT_ALREADY_STARTED", "Участник уже вышел на дистанцию — измените данные через организатора")
+            values = (
+                last_name, first_name, form.get("middle_name") or "", form.get("birth_year") or "",
+                form.get("gender") or "", form.get("group_name") or "", course_id,
+                form.get("qualification") or "", form.get("chip_number") or "",
+            )
+            db.execute(
+                "UPDATE team_entries SET last_name=?,first_name=?,middle_name=?,birth_year=?,gender=?,group_name=?,course_id=?,qualification=?,chip_number=? WHERE entry_id=? AND representative_id=?",
+                values + (entry_id, rep["representative_id"]),
+            )
+            db.execute(
+                "UPDATE participants SET last_name=?,first_name=?,middle_name=?,birth_year=?,gender=?,group_name=?,course_id=?,qualification=?,chip_number=? WHERE event_id=? AND participant_id=?",
+                values + (event_id, participant_id),
+            )
+            return "/team/event/" + urllib.parse.quote(event_id)
+        if action == "delete_entry":
+            entry_id = form.get("entry_id") or ""
+            entry = db.execute(
+                "SELECT participant_id FROM team_entries WHERE entry_id=? AND event_id=? AND representative_id=?",
+                (entry_id, event_id, rep["representative_id"]),
+            ).fetchone()
+            if entry:
+                activity = db.execute(
+                    "SELECT EXISTS(SELECT 1 FROM marks WHERE event_id=? AND participant_id=?) OR EXISTS(SELECT 1 FROM track_points WHERE event_id=? AND participant_id=?) AS active",
+                    (event_id, entry["participant_id"], event_id, entry["participant_id"]),
+                ).fetchone()["active"]
+                if activity:
+                    raise HttpError(409, "PARTICIPANT_ALREADY_STARTED", "Участник уже вышел на дистанцию — удалить его может только организатор")
+                db.execute("DELETE FROM participants WHERE event_id=? AND participant_id=?", (event_id, entry["participant_id"]))
+                db.execute("DELETE FROM team_entries WHERE entry_id=? AND representative_id=?", (entry_id, rep["representative_id"]))
             return "/team/event/" + urllib.parse.quote(event_id)
         return "/team"
 
@@ -5358,13 +5429,27 @@ window.addEventListener('online',()=>syncQueue(false));
             "suspicious": db.execute("SELECT COUNT(*) AS c FROM marks WHERE event_id=? AND status!='OK'", (event_id,)).fetchone()["c"],
             "gps_active": gps_active,
         }
+        live_rows = self.public_results_payload(db, event_id).get("participants", [])
+        waiting_rows = [p for p in live_rows if not p.get("first_mark_time") and not p.get("actual_start_time")]
+        finished_rows = [p for p in live_rows if p.get("finish_time")]
+        course_rows = [p for p in live_rows if (p.get("first_mark_time") or p.get("actual_start_time")) and not p.get("finish_time")]
+        latest_marks = marks[:6]
+        attention: List[Tuple[str, str, str]] = []
+        if suspicious:
+            attention.append(("Спорные отметки", str(len(suspicious)), "results-module"))
+        if participants_without_course:
+            attention.append(("Без дистанции", str(participants_without_course), "participants-module"))
+        if courses_without_controls:
+            attention.append(("Дистанции без КП", str(courses_without_controls), "courses-module"))
+        if cps_without_coords:
+            attention.append(("КП без координат", str(cps_without_coords), "cp-module"))
         event_payload = json.dumps(self.event_qr_payload(event), ensure_ascii=False, indent=2)
         pwa_url = self.join_event_url_for_request(event)
         pwa_path = self.join_event_path(event)
 
         out: List[str] = []
         out.append("<section id='overview-dashboard' class='card module-card tab-panel active'>")
-        out.append("<div class='module-head'><div><h2>Обзор события</h2><p class='module-desc'>Краткое состояние мероприятия и быстрые действия.</p></div></div>")
+        out.append("<div class='module-head'><div><div class='eyebrow'>Центр управления</div><h2>Событие сейчас</h2><p class='module-desc'>Старт, финиш, отметки и ситуации, которые требуют внимания организатора.</p></div><div class='overview-refresh'><label class='auto-refresh'><input id='overviewAutoRefresh' type='checkbox' checked> авто, <span id='overviewCountdown'>30</span> сек</label><button type='button' onclick='location.reload()'>↻ Обновить</button></div></div>")
         out.append("<div class='hero'>")
         out.append(f"<div><h2>{esc(event['event_name'])}</h2><p class='muted'>ID: <code>{esc(event_id)}</code></p></div>")
         out.append("<div class='stats'>")
@@ -5376,6 +5461,33 @@ window.addEventListener('online',()=>syncQueue(false));
         out.append(f"<div class='{'warn' if stats['suspicious'] else ''}'><b>{stats['suspicious']}</b><span>спорных</span></div>")
         out.append(f"<div><b>{stats['gps_active']}</b><span>GPS активных</span></div>")
         out.append("</div></div>")
+        out.append("<div class='live-state-grid'>")
+        out.append(f"<button type='button' class='live-state waiting tab-btn' data-tab='participants-module'><span>Ожидают старта</span><b>{len(waiting_rows)}</b><small>из {len(live_rows)} участников</small></button>")
+        out.append(f"<a class='live-state course' target='_blank' href='/public/{urllib.parse.quote(event_id)}/map'><span>На дистанции</span><b>{len(course_rows)}</b><small>открыть GPS-карту</small></a>")
+        out.append(f"<button type='button' class='live-state finished tab-btn' data-tab='results-module'><span>Финишировали</span><b>{len(finished_rows)}</b><small>результаты и протокол</small></button>")
+        out.append(f"<button type='button' class='live-state attention tab-btn' data-tab='results-module'><span>Требуют внимания</span><b>{len(suspicious)}</b><small>спорные отметки</small></button>")
+        out.append("</div>")
+        out.append("<div class='operations-grid'>")
+        out.append("<section class='operations-card'><div class='operations-head'><h3>Последние отметки</h3><button type='button' class='mini tab-btn' data-tab='results-module'>Все отметки</button></div>")
+        if latest_marks:
+            out.append("<div class='activity-list'>")
+            for mark in latest_marks:
+                mark_name = " ".join(filter(None, [str(mark["last_name"] or ""), str(mark["first_name"] or "")])).strip() or "Участник"
+                mark_ok = str(mark["status"] or "") == "OK"
+                out.append(f"<div class='activity-row'><span class='activity-icon {'ok' if mark_ok else 'warn'}'>{'✓' if mark_ok else '!'}</span><div><b>КП {esc(mark['cp_id'])} · №{esc(mark['bib_number'])}</b><small>{esc(mark_name)}</small></div><time>{esc(str(mark['timestamp_device'] or ''))}</time></div>")
+            out.append("</div>")
+        else:
+            out.append("<div class='empty-state'>Отметок пока нет. Они появятся здесь сразу после синхронизации участника.</div>")
+        out.append("</section>")
+        out.append("<section class='operations-card'><div class='operations-head'><h3>Требует внимания</h3><span class='muted'>проверка готовности</span></div>")
+        if attention:
+            out.append("<div class='attention-list'>")
+            for label, count, target in attention:
+                out.append(f"<button type='button' class='attention-row tab-btn' data-tab='{esc(target)}'><span>{esc(label)}</span><b>{esc(count)}</b><i>Открыть →</i></button>")
+            out.append("</div>")
+        else:
+            out.append("<div class='empty-state success'>✓ Критичных проблем не найдено</div>")
+        out.append("</section></div>")
         out.append("<div class='readiness-grid'>")
         out.append("<div class='ready-card ok'>✓ Основные данные события созданы</div>")
         out.append(f"<div class='ready-card {'warn' if courses_without_controls else 'ok'}'>{'⚠' if courses_without_controls else '✓'} Дистанций без КП: {courses_without_controls}</div>")
@@ -5450,7 +5562,7 @@ window.addEventListener('online',()=>syncQueue(false));
         out.append("<div class='subnav'><span>Рабочие блоки:</span><a href='#participants-module'>Группы → дистанции</a><a href='#participants-module'>Добавление</a><a href='#participants-module'>Импорт</a><a href='#participants-list'>Список</a></div>")
         out.append(self.participants_controls(db, event, courses))
         out.append("<div id='participants-list'></div>")
-        out.append(self.participants_table(participants, event_id))
+        out.append(self.participants_table(participants, event_id, live_rows))
         out.append("</section>")
 
         out.append("<section id='courses-module' class='card module-card tab-panel'><div class='module-head'><div><h2>3. Дистанции и порядок прохождения</h2><p class='module-desc'>Дистанция собирается из уже созданных КП. У каждого участника указывается course_id, и порядок проверяется именно по этой дистанции.</p></div></div>")
@@ -5846,24 +5958,40 @@ pre{{white-space:pre-wrap;word-break:break-word;text-align:left;font-size:10px;b
         </form></details>
         """
 
-    def participants_table(self, participants: Iterable[sqlite3.Row], event_id: str) -> str:
+    def participants_table(self, participants: Iterable[sqlite3.Row], event_id: str, live_rows: Optional[Iterable[Dict[str, Any]]] = None) -> str:
         participants_list = list(participants)
+        live_by_id = {str(row.get("participant_id") or ""): row for row in (live_rows or [])}
         out = []
         out.append("<form method='post' action='/admin/action' id='bulkParticipantsForm' onsubmit=\"return prepareBulkParticipantsDelete() && confirm('Удалить выбранных участников и связанные с ними отметки/треки?')\">")
         out.append("<input type='hidden' name='action' value='delete_participants_bulk'><input type='hidden' name='tab' value='participants-module'>")
-        out.append(f"<input type='hidden' name='event_id' value='{esc(event_id)}'><input type='hidden' name='confirm' value='yes'><input type='hidden' name='participant_ids' id='bulkParticipantIds'>")
-        out.append("<div class='toolbar'><button class='danger' type='submit'>Удалить выбранных</button><button type='button' onclick=\"document.querySelectorAll('.participant-check').forEach(x=>x.checked=true)\">Выбрать всех</button><button type='button' onclick=\"document.querySelectorAll('.participant-check').forEach(x=>x.checked=false)\">Снять выбор</button></div>")
-        out.append("<div class='table-wrap'><table><tr><th><input type='checkbox' onclick=\"document.querySelectorAll('.participant-check').forEach(x=>x.checked=this.checked)\"></th><th>№</th><th>ФИО</th><th>Группа</th><th>Коллектив</th><th>Год</th><th>Чип</th><th>Территория</th><th>Дистанция</th><th>Цвет GPS</th><th>Старт</th><th>Тип</th><th>Статус</th><th>Действие</th></tr>")
+        out.append(f"<input type='hidden' name='event_id' value='{esc(event_id)}'><input type='hidden' name='confirm' value='yes'><input type='hidden' name='participant_ids' id='bulkParticipantIds'></form>")
+        out.append("<div class='toolbar'><button class='danger' type='submit' form='bulkParticipantsForm'>Удалить выбранных</button><button type='button' onclick=\"document.querySelectorAll('.participant-check').forEach(x=>x.checked=true)\">Выбрать всех</button><button type='button' onclick=\"document.querySelectorAll('.participant-check').forEach(x=>x.checked=false)\">Снять выбор</button></div>")
+        out.append("<div class='table-wrap'><table class='participants-table'><tr><th><input type='checkbox' onclick=\"document.querySelectorAll('.participant-check').forEach(x=>x.checked=this.checked)\"></th><th>Участник</th><th>Группа / дистанция</th><th>Коллектив</th><th>Старт</th><th>Сейчас</th><th>Данные</th><th>GPS</th><th>Управление</th></tr>")
         for p in participants_list:
             fio = " ".join([str(p["last_name"] or ""), str(p["first_name"] or ""), str(p["middle_name"] or "")]).strip()
+            live = live_by_id.get(str(p["participant_id"]), {})
+            if live.get("finish_time"):
+                live_text, live_class = "Финишировал", "ok"
+            elif live.get("first_mark_time") or live.get("actual_start_time"):
+                live_text, live_class = "На дистанции", "course"
+            elif str(p["status"] or "") in ("BLOCKED", "DNF", "DSQ"):
+                live_text, live_class = str(p["status"]), "warn"
+            else:
+                live_text, live_class = "Ожидает старта", "waiting"
             out.append("<tr>")
             color = normalize_hex_color(p['participant_color'] if 'participant_color' in p.keys() else '') or '#1565C0'
             color_form = f"<form method='post' action='/admin/action' class='inline-form'><input type='hidden' name='action' value='set_participant_color'><input type='hidden' name='tab' value='participants-module'><input type='hidden' name='event_id' value='{esc(event_id)}'><input type='hidden' name='participant_id' value='{esc(p['participant_id'])}'><input type='color' name='participant_color' value='{esc(color)}' style='width:54px;padding:2px'><button type='submit'>OK</button></form>"
             out.append(f"<td><input class='participant-check' type='checkbox' value='{esc(p['participant_id'])}'></td>")
-            out.append(f"<td>{esc(p['bib_number'])}</td><td>{esc(fio)}</td><td>{esc(p['group_name'])}</td><td>{esc(p['organization'])}</td><td>{esc(p['birth_year'] or p['birth_date'])}</td><td>{esc(p['chip_number'])}</td><td>{esc(p['territory'])}</td><td>{esc(p['course_id'])}</td><td>{color_form}</td><td>{esc(p['planned_start_time'])}</td><td>{esc(p['registration_type'])}</td>")
-            badge = "badge ok" if p["status"] in ("REGISTERED", "ON_COURSE", "FINISHED") else "badge warn"
-            out.append(f"<td><span class='{badge}'>{esc(p['status'])}</span></td>")
+            participant_url = f"/public/{urllib.parse.quote(event_id)}/participant/{urllib.parse.quote(str(p['participant_id']))}"
+            out.append(f"<td><a class='participant-name' target='_blank' href='{participant_url}'><b>№{esc(p['bib_number'])} · {esc(fio or 'Без имени')}</b></a><small>ID: {esc(p['participant_id'])}<br>{esc(p['birth_year'] or p['birth_date'] or '')} · чип {esc(p['chip_number'] or '—')}</small></td>")
+            out.append(f"<td><b>{esc(p['group_name'] or 'Без группы')}</b><small>{esc(p['course_id'] or 'Дистанция не назначена')}</small></td>")
+            out.append(f"<td>{esc(p['organization'] or '—')}<small>{esc(p['territory'] or '')}</small></td>")
+            out.append(f"<td>{esc(p['planned_start_time'] or '—')}</td>")
+            out.append(f"<td><span class='live-badge {live_class}'>{esc(live_text)}</span></td>")
+            out.append(f"<td><b>{int(live.get('marks_count') or 0)} КП</b><small>{esc(p['registration_type'] or '')}</small></td>")
+            out.append(f"<td><b>{int(live.get('track_points_count') or 0)} точек</b>{color_form}</td>")
             out.append("<td><div class='row-actions'>")
+            out.append(f"<a class='button mini' target='_blank' href='{participant_url}'>Карточка</a>")
             out.append("<form method='post' action='/admin/action' class='inline-form'>")
             out.append("<input type='hidden' name='action' value='set_participant_status'><input type='hidden' name='tab' value='participants-module'>")
             out.append(f"<input type='hidden' name='event_id' value='{esc(event_id)}'>")
@@ -5877,8 +6005,8 @@ pre{{white-space:pre-wrap;word-break:break-word;text-align:left;font-size:10px;b
             out.append("</div></td>")
             out.append("</tr>")
         if not participants_list:
-            out.append("<tr><td colspan='14' class='muted'>Участников пока нет.</td></tr>")
-        out.append("</table></div></form>")
+            out.append("<tr><td colspan='9' class='muted'>Участников пока нет.</td></tr>")
+        out.append("</table></div>")
         out.append("""<script>
 function prepareBulkParticipantsDelete(){
   const ids = Array.from(document.querySelectorAll('.participant-check:checked')).map(x => x.value).filter(Boolean);
@@ -5982,7 +6110,7 @@ function prepareBulkParticipantsDelete(){
 :root{--bg:#f5f7fb;--card:#fff;--text:#172033;--muted:#68758a;--line:#dfe5ef;--primary:#2563eb;--danger:#dc2626;--warn:#f59e0b;--ok:#16a34a}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Arial,Helvetica,sans-serif;font-size:15px}.layout{display:grid;grid-template-columns:320px 1fr;min-height:100vh}.sidebar{background:#111827;color:white;padding:22px;position:sticky;top:0;height:100vh;overflow:auto}.sidebar h2{margin-top:0}.content{padding:28px;max-width:1300px}.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px;margin:0 0 18px;box-shadow:0 8px 24px rgba(15,23,42,.06)}.module-card{scroll-margin-top:18px}.section-nav{position:sticky;top:0;z-index:20;background:rgba(245,247,251,.94);backdrop-filter:blur(10px);border:1px solid var(--line);border-radius:18px;padding:12px;margin:0 0 18px;box-shadow:0 8px 22px rgba(15,23,42,.05)}.section-nav-title{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);font-weight:900;margin:0 0 8px}.section-nav-links{display:flex;gap:8px;flex-wrap:wrap}.section-nav a,.section-nav button{display:inline-flex;align-items:center;gap:6px;padding:9px 12px;border:1px solid var(--line);border-radius:999px;background:#fff;color:#1e3a8a;text-decoration:none;font-weight:800;cursor:pointer}.section-nav button.active{background:var(--primary);color:#fff;border-color:var(--primary)}.tab-panel{display:none}.tab-panel.active{display:block}.readiness-grid{display:grid;grid-template-columns:repeat(4,minmax(180px,1fr));gap:10px;margin:16px 0}.ready-card{border-radius:14px;padding:12px;font-weight:800}.ready-card.ok{background:#dcfce7;color:#166534}.ready-card.warn{background:#fef3c7;color:#92400e}.readiness-list{display:grid;gap:8px;margin:12px 0}.ready-line{display:grid;grid-template-columns:1.1fr 1.4fr auto;gap:10px;align-items:center;border:1px solid var(--line);border-radius:14px;padding:10px;background:#fff}.ready-line.ok{border-color:#bbf7d0}.ready-line.warn{border-color:#fde68a;background:#fffbeb}.ready-line span{color:var(--muted)}.mini{padding:6px 9px;border-radius:999px;border:1px solid var(--line);background:#fff;color:#1e3a8a;font-weight:800;cursor:pointer}.ready-card.warn{background:#fef3c7;color:#92400e}.quick-grid{display:grid;grid-template-columns:repeat(3,minmax(160px,1fr));gap:10px;margin-top:14px}.quick-action{display:block;text-align:center;border:1px solid var(--line);border-radius:16px;background:#fff;padding:14px;text-decoration:none;color:#1e3a8a;font-weight:900}.subnav{display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:#f8fafc;border:1px solid var(--line);border-radius:14px;padding:10px;margin:0 0 14px}.subnav span{font-weight:900;color:var(--muted);font-size:12px}.subnav a{background:#eef4ff;color:#1e3a8a;text-decoration:none;border-radius:999px;padding:7px 10px;font-weight:800}.module-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin:0 0 14px}.module-head h2{margin:0}.module-desc{margin:6px 0 0;color:var(--muted);max-width:760px}.group-chips{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 14px}.group-chip{background:#eef4ff;border:1px solid #dbeafe;border-radius:999px;padding:7px 10px;font-weight:800;color:#1e3a8a}.group-chip span{color:var(--muted);font-weight:700}.compact{padding:14px}.event-list{display:flex;flex-direction:column;gap:10px}.event-link{display:block;color:white;text-decoration:none;border:1px solid rgba(255,255,255,.14);padding:12px;border-radius:14px;background:rgba(255,255,255,.06)}.event-link.active{background:#2563eb}.event-link span{display:block;color:#cbd5e1;font-size:12px;margin-top:4px}.hero{display:flex;justify-content:space-between;align-items:center;gap:20px}.stats{display:grid;grid-template-columns:repeat(4,120px);gap:10px}.stats div{border:1px solid var(--line);border-radius:14px;padding:12px;text-align:center}.stats b{display:block;font-size:24px}.stats span{color:var(--muted);font-size:12px}.stats .warn b{color:var(--warn)}label{display:flex;flex-direction:column;gap:6px;font-weight:700;color:#334155}input,select,textarea{width:100%;border:1px solid var(--line);border-radius:12px;padding:10px;font:inherit;background:white}textarea{min-height:110px;font-family:Consolas,monospace;font-size:13px}.small-ta{min-height:70px;max-width:340px}.grid-form{display:grid;grid-template-columns:repeat(3,minmax(180px,1fr));gap:14px}.form-actions{grid-column:1/-1;display:flex;gap:10px}.toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}.inline-form{display:inline-flex;gap:8px;align-items:center;margin:0}button,.button{border:0;border-radius:12px;padding:10px 14px;background:#e5e7eb;color:#111827;text-decoration:none;cursor:pointer;font-weight:700;display:inline-block}button.primary,.button.primary{background:var(--primary);color:white}button.danger,.button.danger{background:var(--danger);color:white}.muted{color:var(--muted)}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:14px}table{border-collapse:collapse;width:100%;background:white}th,td{border-bottom:1px solid var(--line);padding:9px;text-align:left;vertical-align:top}th{background:#f1f5f9;font-size:13px}code{background:#eef2ff;padding:2px 5px;border-radius:6px}.badge{display:inline-block;padding:4px 8px;border-radius:999px;font-weight:700;font-size:12px}.badge.ok{background:#dcfce7;color:#166534}.badge.warn{background:#fef3c7;color:#92400e}.checkbox{justify-content:center}.checkbox input{width:auto}details{border:1px dashed var(--line);border-radius:14px;padding:12px;margin:12px 0}summary{cursor:pointer;font-weight:700}.program-block{border:1px solid var(--line);border-radius:14px;padding:12px;margin:10px 0;background:#f8fafc}.course-chips{display:flex;gap:8px;flex-wrap:wrap}.course-chip{display:grid;gap:2px;border:1px solid var(--line);background:#fff;border-radius:999px;padding:8px 12px}.course-chip b{color:#1d4ed8}.course-chip small{color:var(--muted)}.course-card{border:1px solid var(--line);border-radius:16px;padding:14px;margin:12px 0;background:#fbfdff}.course-card h3{margin:0 0 6px}.admin-topnav{display:flex;justify-content:space-between;align-items:center;gap:12px;background:#0f172a;color:#fff;padding:12px 22px;border-bottom:1px solid rgba(255,255,255,.12)}.admin-brand{color:#fff;text-decoration:none;font-weight:900}.admin-topnav nav{display:flex;gap:10px;flex-wrap:wrap}.admin-topnav a{color:#fff;text-decoration:none;background:rgba(255,255,255,.10);padding:8px 12px;border-radius:10px}.admin-topnav a:hover{background:rgba(255,255,255,.18)}@media(max-width:980px){.layout{grid-template-columns:1fr}.sidebar{position:static;height:auto;padding:14px}.content{padding:12px}.grid-form{grid-template-columns:1fr}.hero{display:block}.stats{grid-template-columns:repeat(2,1fr);margin-top:14px}.readiness-grid,.quick-grid{grid-template-columns:1fr}.section-nav{position:static;border-radius:14px;overflow:auto}.section-nav-links{display:flex;flex-wrap:nowrap;overflow-x:auto;padding-bottom:4px}.section-nav a,.section-nav button{white-space:nowrap}.admin-topnav{display:block;padding:12px}.admin-topnav nav{margin-top:10px;overflow-x:auto;flex-wrap:nowrap}.card{border-radius:14px;padding:14px}.table-wrap{max-width:100%;overflow-x:auto}th,td{font-size:13px;padding:7px}.toolbar{align-items:stretch}.toolbar .button,.toolbar button,.toolbar form{width:100%}.inline-form{display:flex;flex-wrap:wrap;width:100%}input,select,textarea{font-size:16px}}
 </style><style>
-.admin-topnav{position:sticky;top:0;z-index:100}.admin-brand{font-size:18px}.layout{grid-template-columns:280px minmax(0,1fr)}.sidebar{background:linear-gradient(180deg,#0f172a,#172554);padding:18px}.sidebar h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:#94a3b8}.sidebar .card{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.12);box-shadow:none}.sidebar label{color:#dbeafe}.sidebar input,.sidebar select{background:#fff}.event-link{transition:background .15s ease,border-color .15s ease}.event-link:hover{background:rgba(255,255,255,.12);text-decoration:none}.event-link.active{box-shadow:0 8px 24px rgba(37,99,235,.32)}.content{max-width:1500px;width:100%}.workspace-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:18px}.workspace-head h1{margin:0 0 6px}.workspace-user{display:flex;gap:8px;flex-wrap:wrap}.workspace-user a{background:#fff;border:1px solid var(--line);border-radius:999px;padding:8px 12px;text-decoration:none}.sidebar-create summary{cursor:pointer;color:#fff;font-weight:900;padding:4px 0}.sidebar-create[open] summary{margin-bottom:14px}.section-nav{top:66px}.tab-panel>.card:first-child{border-top:4px solid var(--primary)}@media(max-width:980px){.admin-topnav{position:static}.workspace-head{display:block}.workspace-user{margin-top:12px}.sidebar-create:not([open]){padding:12px}.section-nav{top:0}}
+.admin-topnav{position:sticky;top:0;z-index:100}.admin-brand{font-size:18px}.layout{grid-template-columns:280px minmax(0,1fr)}.sidebar{background:linear-gradient(180deg,#0f172a,#172554);padding:18px}.sidebar h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:#94a3b8}.sidebar .card{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.12);box-shadow:none}.sidebar label{color:#dbeafe}.sidebar input,.sidebar select{background:#fff}.event-link{transition:background .15s ease,border-color .15s ease}.event-link:hover{background:rgba(255,255,255,.12);text-decoration:none}.event-link.active{box-shadow:0 8px 24px rgba(37,99,235,.32)}.content{max-width:1500px;width:100%}.workspace-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:18px}.workspace-head h1{margin:0 0 6px}.workspace-user{display:flex;gap:8px;flex-wrap:wrap}.workspace-user a{background:#fff;border:1px solid var(--line);border-radius:999px;padding:8px 12px;text-decoration:none}.sidebar-create summary{cursor:pointer;color:#fff;font-weight:900;padding:4px 0}.sidebar-create[open] summary{margin-bottom:14px}.section-nav{top:66px}.tab-panel>.card:first-child{border-top:4px solid var(--primary)}.eyebrow{font-size:11px;text-transform:uppercase;letter-spacing:.1em;font-weight:900;color:var(--primary);margin-bottom:5px}.overview-refresh{display:flex;align-items:center;gap:10px}.auto-refresh{display:flex;flex-direction:row;align-items:center;gap:5px;font-size:12px;color:var(--muted);white-space:nowrap}.auto-refresh input{width:auto}.live-state-grid{display:grid;grid-template-columns:repeat(4,minmax(150px,1fr));gap:12px;margin:18px 0}.live-state{display:grid;gap:5px;text-align:left;border:1px solid var(--line);border-radius:18px;padding:16px;background:#fff;text-decoration:none;box-shadow:0 5px 16px rgba(15,23,42,.05);color:var(--text)}.live-state span{font-weight:800}.live-state b{font-size:34px;line-height:1}.live-state small{color:var(--muted)}.live-state.waiting{border-top:4px solid #64748b}.live-state.course{border-top:4px solid #2563eb}.live-state.finished{border-top:4px solid #16a34a}.live-state.attention{border-top:4px solid #f97316}.live-state.attention b{color:#c2410c}.operations-grid{display:grid;grid-template-columns:1.4fr 1fr;gap:14px;margin:18px 0}.operations-card{border:1px solid var(--line);border-radius:18px;background:#fff;padding:16px}.operations-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}.operations-head h3{margin:0}.activity-list,.attention-list{display:grid;gap:8px}.activity-row{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:center;padding:10px;border-radius:13px;background:#f8fafc}.activity-row small,.participants-table small{display:block;color:var(--muted);margin-top:4px;line-height:1.35}.activity-row time{font-size:12px;color:var(--muted);text-align:right}.activity-icon{display:grid;place-items:center;width:30px;height:30px;border-radius:50%;font-weight:900}.activity-icon.ok{background:#dcfce7;color:#166534}.activity-icon.warn{background:#ffedd5;color:#9a3412}.attention-row{display:grid;grid-template-columns:1fr auto auto;gap:10px;align-items:center;width:100%;text-align:left;background:#fff7ed;border:1px solid #fed7aa}.attention-row b{font-size:18px;color:#9a3412}.attention-row i{font-style:normal;font-size:12px;color:#9a3412}.empty-state{padding:22px;border:1px dashed var(--line);border-radius:14px;text-align:center;color:var(--muted);background:#f8fafc}.empty-state.success{background:#f0fdf4;border-color:#bbf7d0;color:#166534}.participants-table{min-width:1080px}.participants-table tr:hover td{background:#f8fbff}.participant-name{color:#172033;text-decoration:none}.participant-name:hover{color:var(--primary)}.live-badge{display:inline-block;border-radius:999px;padding:6px 9px;font-size:12px;font-weight:900;white-space:nowrap}.live-badge.ok{background:#dcfce7;color:#166534}.live-badge.course{background:#dbeafe;color:#1d4ed8}.live-badge.waiting{background:#f1f5f9;color:#475569}.live-badge.warn{background:#ffedd5;color:#9a3412}.row-actions{display:grid;gap:7px;min-width:205px}.row-actions .inline-form{display:grid;grid-template-columns:1fr auto}.row-actions .button{width:100%;text-align:center}@media(max-width:1100px){.live-state-grid{grid-template-columns:repeat(2,1fr)}.operations-grid{grid-template-columns:1fr}}@media(max-width:980px){.admin-topnav{position:static}.workspace-head{display:block}.workspace-user{margin-top:12px}.sidebar-create:not([open]){padding:12px}.section-nav{top:0}.overview-refresh{margin-top:10px;flex-wrap:wrap}.live-state-grid{grid-template-columns:1fr 1fr}.activity-row{grid-template-columns:auto 1fr}.activity-row time{grid-column:2;text-align:left}.operations-grid{grid-template-columns:1fr}}@media(max-width:520px){.live-state-grid{grid-template-columns:1fr}}
 </style></head><body><header class='admin-topnav'><a class='admin-brand' href='/'>Мобильная отметка</a><nav><a href='/admin'>Рабочий стол</a><a href='/'>Публичная страница</a><a href='/participant'>Экран участника</a><a href='/logout'>Выйти</a></nav></header>
         """
 
@@ -6009,6 +6137,19 @@ document.querySelectorAll('textarea[readonly]').forEach(t=>{t.title='Нажми�
   const params = new URLSearchParams(window.location.search);
   const initial = params.get('tab') || (location.hash ? location.hash.slice(1) : '') || 'overview-dashboard';
   if (panels.some(p => p.id === initial)) showTab(initial, false);
+  const autoRefresh = document.getElementById('overviewAutoRefresh');
+  const countdown = document.getElementById('overviewCountdown');
+  let seconds = 30;
+  if (autoRefresh && countdown) setInterval(() => {
+    if (!autoRefresh.checked || !document.getElementById('overview-dashboard')?.classList.contains('active')) {
+      seconds = 30;
+      countdown.textContent = String(seconds);
+      return;
+    }
+    seconds -= 1;
+    countdown.textContent = String(seconds);
+    if (seconds <= 0) location.reload();
+  }, 1000);
 })();
 </script></body></html>
         """
