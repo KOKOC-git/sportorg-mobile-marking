@@ -1,5 +1,6 @@
 import SwiftUI
 import MapKit
+import CoreLocation
 
 struct Organizer: Codable {
     let organizerId: String
@@ -149,6 +150,7 @@ struct IssuesResponse: Codable { let marks: [OrganizerMark] }
 struct MarkResponse: Codable { let mark: OrganizerMark }
 struct GPSResponse: Codable { let participants: [GPSParticipant] }
 struct EventBundleResponse: Codable { let controlPoints: [OrganizerControlPoint]; enum CodingKeys: String, CodingKey { case controlPoints = "control_points" } }
+struct ControlPointResponse: Codable { let controlPoint: OrganizerControlPoint; enum CodingKeys: String, CodingKey { case controlPoint = "control_point" } }
 struct APIErrorResponse: Codable { let message: String? }
 
 enum OrganizerAPIError: LocalizedError {
@@ -232,6 +234,14 @@ struct OrganizerAPI {
         let response: EventBundleResponse = try await request("/api/events/\(eventId)?token=\(token)")
         return response.controlPoints
     }
+
+    func placeControl(token: String, event: OrganizerEvent, cp: OrganizerControlPoint, location: CLLocation) async throws {
+        let _: ControlPointResponse = try await request("/api/organizer/mobile/control-points/place", method: "POST", body: [
+            "organizer_token": token, "event_id": event.eventId, "cp_id": cp.cpId,
+            "lat": String(location.coordinate.latitude), "lon": String(location.coordinate.longitude),
+            "accuracy_m": String(location.horizontalAccuracy), "device_name": UIDevice.current.name
+        ])
+    }
 }
 
 @MainActor
@@ -292,6 +302,14 @@ final class OrganizerStore: ObservableObject {
         } catch {
             errorMessage = error.localizedDescription; isLoading = false; return false
         }
+    }
+
+    func placeControl(_ cp: OrganizerControlPoint, event: OrganizerEvent, location: CLLocation) async -> Bool {
+        isLoading = true; errorMessage = ""
+        do {
+            try await OrganizerAPI(baseURL: serverURL).placeControl(token: token, event: event, cp: cp, location: location)
+            await loadResults(event: event); isLoading = false; return true
+        } catch { errorMessage = error.localizedDescription; isLoading = false; return false }
     }
 
     func setStatus(_ status: String, participant: LiveParticipant, event: OrganizerEvent) async -> Bool {
@@ -465,7 +483,7 @@ struct ControlPointsView: View {
             }
             Section("КП соревнования") {
                 ForEach(filtered.sorted { ($0.orderIndex ?? 999_999) < ($1.orderIndex ?? 999_999) }) { cp in
-                    VStack(alignment: .leading, spacing: 7) {
+                    NavigationLink { ControlPointPlacementView(event: event, cpId: cp.cpId) } label: { VStack(alignment: .leading, spacing: 7) {
                         HStack {
                             Image(systemName: cp.isPlaced ? "checkmark.circle.fill" : "exclamationmark.circle.fill").foregroundStyle(cp.isPlaced ? .green : .orange)
                             Text("КП \(cp.cpId)").font(.headline)
@@ -477,13 +495,80 @@ struct ControlPointsView: View {
                             HStack { Text("Радиус: \(Int(cp.radiusM ?? 0)) м"); Text("Точность: \(cp.placementAccuracyM.map { String(format: "%.1f м", $0) } ?? "—")") }.font(.caption).foregroundStyle(.secondary)
                             if let placedAt = cp.placedAt, !placedAt.isEmpty { Text("Поставлен: \(placedAt)").font(.caption2).foregroundStyle(.secondary) }
                         } else { Text("Координаты постановки не назначены").font(.caption).foregroundStyle(.orange) }
-                    }.padding(.vertical, 5)
+                    }.padding(.vertical, 5) }
                 }
             }
         }
         .navigationTitle("Контрольные пункты")
         .searchable(text: $search, prompt: "Номер или название КП")
         .refreshable { await store.loadResults(event: event) }
+    }
+}
+
+@MainActor
+final class PlacementLocationService: NSObject, ObservableObject, @preconcurrency CLLocationManagerDelegate {
+    @Published var location: CLLocation?
+    @Published var errorMessage = ""
+    @Published var isUpdating = false
+    private let manager = CLLocationManager()
+
+    override init() { super.init(); manager.delegate = self; manager.desiredAccuracy = kCLLocationAccuracyBest }
+    func start() { errorMessage = ""; isUpdating = true; manager.requestWhenInUseAuthorization(); manager.startUpdatingLocation() }
+    func stop() { manager.stopUpdatingLocation(); isUpdating = false }
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let latest = locations.last, latest.horizontalAccuracy >= 0 else { return }
+        location = latest
+        if latest.horizontalAccuracy <= 10 { stop() }
+    }
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) { errorMessage = error.localizedDescription; isUpdating = false }
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        if manager.authorizationStatus == .denied || manager.authorizationStatus == .restricted { errorMessage = "Доступ к геолокации запрещён"; isUpdating = false }
+    }
+}
+
+struct ControlPointPlacementView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    @StateObject private var locationService = PlacementLocationService()
+    let event: OrganizerEvent
+    let cpId: String
+    @State private var showConfirmation = false
+
+    private var cp: OrganizerControlPoint? { store.controlPoints.first { $0.cpId == cpId } }
+    var body: some View {
+        Form {
+            if let cp {
+                Section("Контрольный пункт") {
+                    LabeledContent("Номер", value: cp.cpId)
+                    LabeledContent("Название", value: cp.cpName ?? "—")
+                    LabeledContent("Радиус", value: "\(Int(cp.radiusM ?? 0)) м")
+                    LabeledContent("Текущий статус", value: cp.isPlaced ? "Поставлен" : "Без координат")
+                    if cp.isPlaced { Text(String(format: "%.6f, %.6f", cp.lat ?? 0, cp.lon ?? 0)).font(.caption.monospaced()) }
+                }
+                Section("Геолокация iPhone") {
+                    if let location = locationService.location {
+                        LabeledContent("Широта", value: String(format: "%.7f", location.coordinate.latitude))
+                        LabeledContent("Долгота", value: String(format: "%.7f", location.coordinate.longitude))
+                        LabeledContent("Точность", value: String(format: "%.1f м", location.horizontalAccuracy))
+                        if location.horizontalAccuracy > 20 { Text("Точность пока низкая. Подождите под открытым небом.").font(.caption).foregroundStyle(.orange) }
+                    } else { Text("Нажмите «Получить координаты» и дождитесь устойчивой точности.").foregroundStyle(.secondary) }
+                    Button { locationService.start() } label: { Label(locationService.isUpdating ? "Уточняем координаты…" : "Получить координаты", systemImage: "location.fill") }
+                    if locationService.isUpdating { ProgressView() }
+                }
+                Section {
+                    Button { showConfirmation = true } label: { Label(cp.isPlaced ? "Обновить постановку КП" : "Поставить КП здесь", systemImage: "mappin.and.ellipse") }
+                        .disabled(locationService.location == nil || store.isLoading)
+                } footer: { Text("Координаты будут сразу использоваться для проверки отметок участников.") }
+            }
+            if !locationService.errorMessage.isEmpty { Section { Text(locationService.errorMessage).foregroundStyle(.red) } }
+            if !store.errorMessage.isEmpty { Section { Text(store.errorMessage).foregroundStyle(.red) } }
+        }
+        .navigationTitle("Постановка КП")
+        .confirmationDialog("Сохранить координаты КП?", isPresented: $showConfirmation, titleVisibility: .visible) {
+            Button("Сохранить") { if let cp, let location = locationService.location { Task { _ = await store.placeControl(cp, event: event, location: location) } } }
+            Button("Отмена", role: .cancel) { }
+        } message: { Text("Проверьте точность перед сохранением.") }
+        .onDisappear { locationService.stop() }
+        .overlay { if store.isLoading { ProgressView().padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14)) } }
     }
 }
 

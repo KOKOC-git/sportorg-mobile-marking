@@ -1438,6 +1438,23 @@ class Handler(BaseHTTPRequestHandler):
         )
         return row_to_dict(db.execute("SELECT * FROM marks WHERE event_id=? AND mark_id=?", (event_id, mark_id)).fetchone())
 
+    def organizer_mobile_place_control(self, db: sqlite3.Connection, org: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
+        event_id, cp_id = str(data.get("event_id") or ""), str(data.get("cp_id") or "")
+        event = get_event(db, event_id)
+        if not event or not self.event_belongs_to_organizer(event, org):
+            raise HttpError(403, "FORBIDDEN", "Нет доступа к событию")
+        cp = db.execute("SELECT * FROM control_points WHERE event_id=? AND cp_id=?", (event_id, cp_id)).fetchone()
+        if not cp:
+            raise HttpError(404, "CP_NOT_FOUND", "Контрольный пункт не найден")
+        lat, lon, accuracy = to_float(data.get("lat")), to_float(data.get("lon")), to_float(data.get("accuracy_m"))
+        if lat is None or lon is None or not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+            raise HttpError(400, "BAD_COORDINATES", "Некорректные координаты")
+        db.execute(
+            "UPDATE control_points SET lat=?,lon=?,placement_accuracy_m=?,placed_at=?,placed_by_device=?,placement_source='ORGANIZER_IOS' WHERE event_id=? AND cp_id=?",
+            (lat, lon, accuracy, utc_now(), str(data.get("device_name") or "iPhone организатора"), event_id, cp_id),
+        )
+        return row_to_dict(db.execute("SELECT * FROM control_points WHERE event_id=? AND cp_id=?", (event_id, cp_id)).fetchone())
+
     def organizer_mobile_timing_links(self, db: sqlite3.Connection, event: Dict[str, Any]) -> List[Dict[str, Any]]:
         event_id = event["event_id"]
         rows = rows_to_dicts(db.execute("SELECT * FROM event_stages WHERE event_id=? AND is_active=1 ORDER BY sequence,stage_code", (event_id,)).fetchall())
@@ -2590,6 +2607,13 @@ class Handler(BaseHTTPRequestHandler):
                     org = self.require_mobile_organizer(db, token)
                     mark = self.organizer_mobile_accept_mark(db, org, data)
                     self.send_json({"ok": True, "mark": mark})
+                    return
+
+                if path == "/api/organizer/mobile/control-points/place":
+                    token = str(data.get("organizer_token") or self.token(query, data) or "")
+                    org = self.require_mobile_organizer(db, token)
+                    cp = self.organizer_mobile_place_control(db, org, data)
+                    self.send_json({"ok": True, "control_point": cp})
                     return
 
                 if path == "/api/events":

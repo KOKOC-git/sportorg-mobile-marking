@@ -9,5 +9,6 @@
 <key>CFBundleVersion</key><string>1</string>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/><key>NSAllowsLocalNetworking</key><true/></dict>
 <key>NSLocalNetworkUsageDescription</key><string>Локальная сеть нужна для подключения к серверу соревнования.</string>
+<key>NSLocationWhenInUseUsageDescription</key><string>Геолокация нужна для точной постановки контрольных пунктов.</string>
 <key>UILaunchScreen</key><dict/>
 </dict></plist>
