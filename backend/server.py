@@ -1436,6 +1436,39 @@ class Handler(BaseHTTPRequestHandler):
             participant_id = str(participant["participant_id"])
         return row_to_dict(db.execute("SELECT * FROM participants WHERE event_id=? AND participant_id=?", (event_id, participant_id)).fetchone())
 
+    def organizer_mobile_import_participants(self, db: sqlite3.Connection, org: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
+        event_id = str(data.get("event_id") or "")
+        self.organizer_mobile_owned_event(db, org, event_id)
+        items = data.get("participants") or []
+        if not isinstance(items, list) or not items:
+            raise HttpError(400, "PARTICIPANTS_REQUIRED", "В файле нет участников")
+        if len(items) > 5000:
+            raise HttpError(400, "TOO_MANY_PARTICIPANTS", "За один раз можно импортировать не более 5000 участников")
+        created = updated = 0
+        for index, raw in enumerate(items, start=2):
+            if not isinstance(raw, dict):
+                raise HttpError(400, "BAD_IMPORT_ROW", f"Строка {index}: некорректные данные")
+            item = dict(raw)
+            bib = to_int(item.get("bib_number"), 0) if item.get("bib_number") not in (None, "") else 0
+            existing = db.execute("SELECT * FROM participants WHERE event_id=? AND bib_number=?", (event_id, bib)).fetchone() if bib > 0 else None
+            if existing:
+                item["participant_id"] = existing["participant_id"]
+                updated += 1
+            else:
+                created += 1
+            group_name = str(item.get("group_name") or "").strip()
+            course_id = str(item.get("course_id") or "").strip()
+            if not course_id:
+                course_id = self.resolve_participant_course(db, event_id, group_name, "")
+                if not course_id and existing:
+                    course_id = str(existing["course_id"] or "")
+                item["course_id"] = course_id
+            try:
+                self.organizer_mobile_save_participant(db, org, {"event_id": event_id, **item})
+            except HttpError as exc:
+                raise HttpError(exc.status, exc.code, f"Строка {index}: {exc.message}") from exc
+        return {"created": created, "updated": updated, "total": len(items)}
+
     def organizer_mobile_issue_marks(self, db: sqlite3.Connection, org: Dict[str, Any], event_id: str) -> List[Dict[str, Any]]:
         event = get_event(db, event_id)
         if not event:
@@ -2658,6 +2691,13 @@ class Handler(BaseHTTPRequestHandler):
                     org = self.require_mobile_organizer(db, token)
                     participant = self.organizer_mobile_save_participant(db, org, data)
                     self.send_json({"ok": True, "participant": participant})
+                    return
+
+                if path == "/api/organizer/mobile/participants/import":
+                    token = str(data.get("organizer_token") or self.token(query, data) or "")
+                    org = self.require_mobile_organizer(db, token)
+                    result = self.organizer_mobile_import_participants(db, org, data)
+                    self.send_json({"ok": True, **result})
                     return
 
                 if path == "/api/organizer/mobile/marks/accept":

@@ -1,6 +1,7 @@
 import SwiftUI
 import MapKit
 import CoreLocation
+import UniformTypeIdentifiers
 
 struct Organizer: Codable {
     let organizerId: String
@@ -194,6 +195,7 @@ struct EventBundleResponse: Codable {
 struct ControlPointResponse: Codable { let controlPoint: OrganizerControlPoint; enum CodingKeys: String, CodingKey { case controlPoint = "control_point" } }
 struct CourseResponse: Codable { let course: OrganizerCourse }
 struct CourseControlResponse: Codable { let courseControl: OrganizerCourseControl; enum CodingKeys: String, CodingKey { case courseControl = "course_control" } }
+struct ParticipantImportResponse: Codable { let created: Int; let updated: Int; let total: Int }
 struct APIErrorResponse: Codable { let message: String? }
 
 enum OrganizerAPIError: LocalizedError {
@@ -212,7 +214,7 @@ struct OrganizerAPI {
 
     private var normalizedBaseURL: String { baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
 
-    private func request<T: Decodable>(_ path: String, method: String = "GET", body: [String: String]? = nil) async throws -> T {
+    private func request<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> T {
         guard let url = URL(string: normalizedBaseURL + path) else { throw OrganizerAPIError.invalidServer }
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -280,6 +282,12 @@ struct OrganizerAPI {
             "birth_year": birthYear, "gender": gender, "chip_number": chip, "qualification": qualification
         ])
         return response.participant
+    }
+
+    func importParticipants(token: String, eventId: String, participants: [[String: String]]) async throws -> ParticipantImportResponse {
+        try await request("/api/organizer/mobile/participants/import", method: "POST", body: [
+            "organizer_token": token, "event_id": eventId, "participants": participants
+        ])
     }
 
     func issues(token: String, eventId: String) async throws -> [OrganizerMark] {
@@ -478,6 +486,14 @@ final class OrganizerStore: ObservableObject {
         } catch { errorMessage = error.localizedDescription; isLoading = false; return false }
     }
 
+    func importParticipants(event: OrganizerEvent, rows: [CSVParticipantRow]) async -> ParticipantImportResponse? {
+        isLoading = true; errorMessage = ""
+        do {
+            let result = try await OrganizerAPI(baseURL: serverURL).importParticipants(token: token, eventId: event.eventId, participants: rows.map(\.payload))
+            await loadResults(event: event); isLoading = false; return result
+        } catch { errorMessage = error.localizedDescription; isLoading = false; return nil }
+    }
+
     func logout() {
         token = ""; organizer = nil; events = []; participants = []; issueMarks = []; gpsParticipants = []; controlPoints = []; courses = []; courseControls = []
         UserDefaults.standard.removeObject(forKey: "organizer.token")
@@ -644,6 +660,7 @@ struct EventOperationsView: View {
     let event: OrganizerEvent
     @State private var search = ""
     @State private var showingCreateParticipant = false
+    @State private var showingImportParticipants = false
     private var waiting: Int { store.participants.filter { !$0.started }.count }
     private var course: Int { store.participants.filter { $0.started && !$0.finished }.count }
     private var finished: Int { store.participants.filter(\.finished).count }
@@ -696,8 +713,14 @@ struct EventOperationsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, prompt: "Номер или фамилия")
         .refreshable { await store.loadResults(event: event) }
-        .toolbar { Button { showingCreateParticipant = true } label: { Image(systemName: "person.badge.plus") }.accessibilityLabel("Добавить участника") }
+        .toolbar {
+            Menu {
+                Button { showingCreateParticipant = true } label: { Label("Добавить вручную", systemImage: "person.badge.plus") }
+                Button { showingImportParticipants = true } label: { Label("Импортировать CSV", systemImage: "tablecells") }
+            } label: { Image(systemName: "person.badge.plus") }
+        }
         .sheet(isPresented: $showingCreateParticipant) { ParticipantEditorView(event: event, participant: nil) }
+        .sheet(isPresented: $showingImportParticipants) { ParticipantCSVImportView(event: event) }
         .overlay {
             if store.participants.isEmpty && store.errorMessage.isEmpty {
                 VStack(spacing: 10) {
@@ -1179,6 +1202,159 @@ struct ParticipantDetailView: View {
     private func request(_ status: String) { pendingStatus = status; showConfirmation = true }
     private func statusTitle(_ status: String) -> String {
         ["ON_COURSE":"Запустить", "REGISTERED":"Вернуть в заявленные", "DNF":"Установить DNF", "DSQ":"Установить DSQ", "BLOCKED":"Заблокировать"][status] ?? status
+    }
+}
+
+struct CSVParticipantRow: Identifiable {
+    let id = UUID()
+    let sourceLine: Int
+    let bib: String
+    let lastName: String
+    let firstName: String
+    let middleName: String
+    let birthYear: String
+    let gender: String
+    let group: String
+    let organization: String
+    let courseId: String
+    let qualification: String
+    let chip: String
+
+    var payload: [String: String] {
+        ["bib_number": bib, "last_name": lastName, "first_name": firstName, "middle_name": middleName,
+         "birth_year": birthYear, "gender": gender, "group_name": group, "organization": organization,
+         "course_id": courseId, "qualification": qualification, "chip_number": chip]
+    }
+}
+
+enum ParticipantCSVError: LocalizedError {
+    case unreadable, empty, missingHeaders
+    var errorDescription: String? {
+        switch self {
+        case .unreadable: return "Не удалось прочитать файл. Сохраните его в UTF-8 или Windows-1251."
+        case .empty: return "CSV-файл пуст."
+        case .missingHeaders: return "В первой строке должны быть столбцы «Фамилия» и «Имя»."
+        }
+    }
+}
+
+struct ParticipantCSVParser {
+    static func parse(data: Data) throws -> [CSVParticipantRow] {
+        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .windowsCP1251) else { throw ParticipantCSVError.unreadable }
+        let firstLine = text.components(separatedBy: .newlines).first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+        let delimiter: Character = firstLine.filter { $0 == ";" }.count >= firstLine.filter { $0 == "," }.count ? ";" : ","
+        var table = split(text, delimiter: delimiter).filter { $0.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
+        if let firstCell = table.first?.first, firstCell.lowercased().replacingOccurrences(of: "\u{feff}", with: "").hasPrefix("sep=") { table.removeFirst() }
+        guard let header = table.first else { throw ParticipantCSVError.empty }
+        let normalized = header.map(normalize)
+        func index(_ aliases: [String]) -> Int? { normalized.firstIndex { aliases.contains($0) } }
+        guard let last = index(["фамилия", "lastname", "last_name"]), let first = index(["имя", "firstname", "first_name"]) else { throw ParticipantCSVError.missingHeaders }
+        let columns: [String: Int?] = [
+            "bib": index(["номер", "стартовыйномер", "bib", "bibnumber", "bib_number"]),
+            "middle": index(["отчество", "middlename", "middle_name"]),
+            "year": index(["годрождения", "год", "birthyear", "birth_year"]),
+            "gender": index(["пол", "gender"]), "group": index(["группа", "group", "groupname", "group_name"]),
+            "organization": index(["команда", "организация", "organization", "team"]),
+            "course": index(["дистанция", "course", "courseid", "course_id"]),
+            "qualification": index(["квалификация", "разряд", "qualification"]),
+            "chip": index(["чип", "chip", "chipnumber", "chip_number"])
+        ]
+        func value(_ row: [String], _ column: Int?) -> String {
+            guard let column, row.indices.contains(column) else { return "" }
+            return row[column].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return table.dropFirst().enumerated().compactMap { offset, row in
+            let lastName = value(row, last), firstName = value(row, first)
+            guard !lastName.isEmpty || !firstName.isEmpty else { return nil }
+            return CSVParticipantRow(sourceLine: offset + 2, bib: value(row, columns["bib"] ?? nil), lastName: lastName, firstName: firstName,
+                middleName: value(row, columns["middle"] ?? nil), birthYear: value(row, columns["year"] ?? nil), gender: normalizeGender(value(row, columns["gender"] ?? nil)),
+                group: value(row, columns["group"] ?? nil), organization: value(row, columns["organization"] ?? nil), courseId: value(row, columns["course"] ?? nil),
+                qualification: value(row, columns["qualification"] ?? nil), chip: value(row, columns["chip"] ?? nil))
+        }
+    }
+
+    private static func normalize(_ value: String) -> String {
+        value.lowercased().replacingOccurrences(of: "\u{feff}", with: "").trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "-", with: "")
+    }
+    private static func normalizeGender(_ value: String) -> String {
+        let clean = value.lowercased()
+        if ["м", "m", "муж", "мужской"].contains(clean) { return "M" }
+        if ["ж", "f", "жен", "женский"].contains(clean) { return "F" }
+        return ""
+    }
+    private static func split(_ text: String, delimiter: Character) -> [[String]] {
+        var rows: [[String]] = [], row: [String] = [], cell = "", quoted = false
+        var index = text.startIndex
+        while index < text.endIndex {
+            let char = text[index]
+            if char == "\"" {
+                let next = text.index(after: index)
+                if quoted && next < text.endIndex && text[next] == "\"" { cell.append("\""); index = next } else { quoted.toggle() }
+            } else if char == delimiter && !quoted { row.append(cell); cell = "" }
+            else if (char == "\n" || char == "\r") && !quoted {
+                if char == "\r" { let next = text.index(after: index); if next < text.endIndex && text[next] == "\n" { index = next } }
+                row.append(cell); rows.append(row); row = []; cell = ""
+            } else { cell.append(char) }
+            index = text.index(after: index)
+        }
+        if !cell.isEmpty || !row.isEmpty { row.append(cell); rows.append(row) }
+        return rows
+    }
+}
+
+struct ParticipantCSVImportView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    @Environment(\.dismiss) private var dismiss
+    let event: OrganizerEvent
+    @State private var rows: [CSVParticipantRow] = []
+    @State private var fileName = ""
+    @State private var parseError = ""
+    @State private var showingPicker = false
+    @State private var importResult: ParticipantImportResponse?
+
+    private var rowErrors: [String] {
+        var errors: [String] = []
+        for row in rows {
+            if row.lastName.isEmpty || row.firstName.isEmpty { errors.append("Строка \(row.sourceLine): не заполнены фамилия или имя") }
+            if !row.bib.isEmpty && (Int(row.bib) ?? 0) <= 0 { errors.append("Строка \(row.sourceLine): некорректный стартовый номер") }
+            if !row.courseId.isEmpty && !store.courses.contains(where: { $0.courseId == row.courseId }) { errors.append("Строка \(row.sourceLine): дистанция «\(row.courseId)» не найдена") }
+        }
+        return errors
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button { showingPicker = true } label: { Label(fileName.isEmpty ? "Выбрать CSV-файл" : "Выбрать другой файл", systemImage: "doc.badge.plus") }
+                    if !fileName.isEmpty { LabeledContent("Файл", value: fileName); LabeledContent("Найдено", value: "\(rows.count) участников") }
+                } footer: { Text("Заголовки: Номер; Фамилия; Имя; Отчество; Год рождения; Пол; Группа; Команда; Дистанция; Квалификация; Чип") }
+                if !parseError.isEmpty { Section("Ошибка файла") { Text(parseError).foregroundStyle(.red) } }
+                if !rowErrors.isEmpty { Section("Нужно исправить") { ForEach(rowErrors.prefix(20), id: \.self) { Text($0).foregroundStyle(.red) } } }
+                if !rows.isEmpty {
+                    Section("Предпросмотр первых строк") {
+                        ForEach(rows.prefix(30)) { row in
+                            HStack { Text(row.bib.isEmpty ? "авто" : "№\(row.bib)").font(.caption.bold()).frame(width: 50); VStack(alignment: .leading) { Text("\(row.lastName) \(row.firstName)"); Text([row.group, row.courseId, row.organization].filter { !$0.isEmpty }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) } }
+                        }
+                    }
+                }
+                if let result = importResult { Section { Label("Импортировано: \(result.total). Новых: \(result.created), обновлено: \(result.updated).", systemImage: "checkmark.circle.fill").foregroundStyle(.green) } }
+                if !store.errorMessage.isEmpty { Section { Text(store.errorMessage).foregroundStyle(.red) } }
+            }
+            .navigationTitle("Импорт участников").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(importResult == nil ? "Отмена" : "Готово") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Импортировать") { Task { importResult = await store.importParticipants(event: event, rows: rows) } }.disabled(rows.isEmpty || !rowErrors.isEmpty || store.isLoading || importResult != nil) }
+            }
+            .fileImporter(isPresented: $showingPicker, allowedContentTypes: [.commaSeparatedText, .plainText]) { result in
+                do {
+                    let url = try result.get(), accessed = url.startAccessingSecurityScopedResource()
+                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                    rows = try ParticipantCSVParser.parse(data: Data(contentsOf: url)); fileName = url.lastPathComponent; parseError = ""; importResult = nil
+                } catch { rows = []; parseError = error.localizedDescription }
+            }
+            .overlay { if store.isLoading { ProgressView().controlSize(.large).padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)) } }
+        }
     }
 }
 
