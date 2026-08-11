@@ -77,6 +77,7 @@ struct LoginResponse: Codable {
 
 struct EventsResponse: Codable { let events: [OrganizerEvent] }
 struct ResultsResponse: Codable { let participants: [LiveParticipant] }
+struct StatusResponse: Codable { let participant: LiveParticipant }
 struct APIErrorResponse: Codable { let message: String? }
 
 enum OrganizerAPIError: LocalizedError {
@@ -128,6 +129,13 @@ struct OrganizerAPI {
         let response: ResultsResponse = try await request("/api/public/events/\(encoded)/results")
         return response.participants
     }
+
+    func setParticipantStatus(token: String, eventId: String, participantId: String, status: String) async throws -> LiveParticipant {
+        let response: StatusResponse = try await request("/api/organizer/mobile/participant/status", method: "POST", body: [
+            "organizer_token": token, "event_id": eventId, "participant_id": participantId, "status": status
+        ])
+        return response.participant
+    }
 }
 
 @MainActor
@@ -167,6 +175,20 @@ final class OrganizerStore: ObservableObject {
         errorMessage = ""
         do { participants = try await OrganizerAPI(baseURL: serverURL).results(eventId: event.eventId) }
         catch { errorMessage = error.localizedDescription }
+    }
+
+    func setStatus(_ status: String, participant: LiveParticipant, event: OrganizerEvent) async -> Bool {
+        isLoading = true; errorMessage = ""
+        do {
+            _ = try await OrganizerAPI(baseURL: serverURL).setParticipantStatus(token: token, eventId: event.eventId, participantId: participant.participantId, status: status)
+            await loadResults(event: event)
+            isLoading = false
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            isLoading = false
+            return false
+        }
     }
 
     func logout() {
@@ -264,12 +286,14 @@ struct EventOperationsView: View {
             }
             Section("Участники") {
                 ForEach(filtered) { participant in
-                    HStack {
-                        Text("№\(participant.bibNumber ?? 0)").font(.caption.bold()).frame(width: 48, alignment: .leading)
-                        VStack(alignment: .leading) { Text(participant.name.isEmpty ? "Участник" : participant.name).font(.headline); Text(participant.groupName ?? participant.courseId ?? "Без дистанции").font(.caption).foregroundStyle(.secondary) }
-                        Spacer()
-                        VStack(alignment: .trailing) { Text(participant.finished ? "Финиш" : participant.started ? "На трассе" : "Ожидает").font(.caption.bold()).foregroundStyle(participant.finished ? .green : participant.started ? .blue : .secondary); Text("КП \(participant.marksCount ?? 0) · GPS \(participant.trackPointsCount ?? 0)").font(.caption2).foregroundStyle(.secondary) }
-                    }.padding(.vertical, 4)
+                    NavigationLink { ParticipantDetailView(event: event, participantId: participant.participantId) } label: {
+                        HStack {
+                            Text("№\(participant.bibNumber ?? 0)").font(.caption.bold()).frame(width: 48, alignment: .leading)
+                            VStack(alignment: .leading) { Text(participant.name.isEmpty ? "Участник" : participant.name).font(.headline); Text(participant.groupName ?? participant.courseId ?? "Без дистанции").font(.caption).foregroundStyle(.secondary) }
+                            Spacer()
+                            VStack(alignment: .trailing) { Text(participant.finished ? "Финиш" : participant.started ? "На трассе" : "Ожидает").font(.caption.bold()).foregroundStyle(participant.finished ? .green : participant.started ? .blue : .secondary); Text("КП \(participant.marksCount ?? 0) · GPS \(participant.trackPointsCount ?? 0)").font(.caption2).foregroundStyle(.secondary) }
+                        }.padding(.vertical, 4)
+                    }
                 }
             }
         }
@@ -287,6 +311,78 @@ struct EventOperationsView: View {
             }
         }
         .task { await store.loadResults(event: event) }
+    }
+}
+
+struct ParticipantDetailView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    @Environment(\.dismiss) private var dismiss
+    let event: OrganizerEvent
+    let participantId: String
+    @State private var pendingStatus = ""
+    @State private var showConfirmation = false
+
+    private var participant: LiveParticipant? { store.participants.first { $0.participantId == participantId } }
+
+    var body: some View {
+        Group {
+            if let participant {
+                List {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(participant.name.isEmpty ? "Участник" : participant.name).font(.title2.bold())
+                            Text("Стартовый номер №\(participant.bibNumber ?? 0)").foregroundStyle(.secondary)
+                            StatusLabel(participant: participant)
+                        }.padding(.vertical, 8)
+                    }
+                    Section("Заявка") {
+                        LabeledContent("Группа", value: participant.groupName ?? "—")
+                        LabeledContent("Дистанция", value: participant.courseId ?? "—")
+                        LabeledContent("Команда", value: participant.organization ?? "—")
+                    }
+                    Section("Данные с дистанции") {
+                        LabeledContent("Отметки КП", value: "\(participant.marksCount ?? 0)")
+                        LabeledContent("GPS-точки", value: "\(participant.trackPointsCount ?? 0)")
+                        LabeledContent("Старт", value: participant.actualStartTime ?? participant.firstMarkTime ?? "—")
+                        LabeledContent("Финиш", value: participant.finishTime ?? "—")
+                    }
+                    Section("Управление") {
+                        if !participant.started {
+                            Button { request("ON_COURSE") } label: { Label("Запустить участника", systemImage: "play.fill") }
+                        }
+                        Button { request("REGISTERED") } label: { Label("Вернуть в заявленные", systemImage: "arrow.uturn.backward") }
+                        Button { request("DNF") } label: { Label("Не финишировал — DNF", systemImage: "flag.slash") }.foregroundStyle(.orange)
+                        Button { request("DSQ") } label: { Label("Дисквалифицировать — DSQ", systemImage: "xmark.octagon") }.foregroundStyle(.red)
+                        Button { request("BLOCKED") } label: { Label("Заблокировать", systemImage: "lock.fill") }.foregroundStyle(.red)
+                    }
+                    if !store.errorMessage.isEmpty { Section { Text(store.errorMessage).foregroundStyle(.red) } }
+                }
+                .confirmationDialog("Изменить статус участника?", isPresented: $showConfirmation, titleVisibility: .visible) {
+                    Button(statusTitle(pendingStatus), role: pendingStatus == "DSQ" || pendingStatus == "BLOCKED" ? .destructive : nil) {
+                        Task { _ = await store.setStatus(pendingStatus, participant: participant, event: event) }
+                    }
+                    Button("Отмена", role: .cancel) { }
+                } message: { Text("Действие будет сразу синхронизировано с панелью организатора.") }
+                .overlay { if store.isLoading { ProgressView().padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)) } }
+            } else {
+                Text("Участник не найден").foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("Карточка участника")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func request(_ status: String) { pendingStatus = status; showConfirmation = true }
+    private func statusTitle(_ status: String) -> String {
+        ["ON_COURSE":"Запустить", "REGISTERED":"Вернуть в заявленные", "DNF":"Установить DNF", "DSQ":"Установить DSQ", "BLOCKED":"Заблокировать"][status] ?? status
+    }
+}
+
+struct StatusLabel: View {
+    let participant: LiveParticipant
+    var body: some View {
+        Label(participant.finished ? "Финишировал" : participant.started ? "На дистанции" : participant.status == "DNF" ? "DNF" : participant.status == "DSQ" ? "DSQ" : "Ожидает старта", systemImage: participant.finished ? "flag.checkered" : participant.started ? "figure.run" : "clock")
+            .font(.callout.bold()).foregroundStyle(participant.finished ? .green : participant.started ? .blue : .secondary)
     }
 }
 

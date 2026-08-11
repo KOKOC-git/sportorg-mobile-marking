@@ -1355,6 +1355,44 @@ class Handler(BaseHTTPRequestHandler):
             })
         return items
 
+    def organizer_mobile_set_participant_status(self, db: sqlite3.Connection, org: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
+        event_id = str(data.get("event_id") or "")
+        participant_id = str(data.get("participant_id") or "")
+        status = str(data.get("status") or "").upper()
+        allowed = {"REGISTERED", "ON_COURSE", "FINISHED", "DNF", "DSQ", "BLOCKED"}
+        if status not in allowed:
+            raise HttpError(400, "BAD_STATUS", "Недопустимый статус участника")
+        event = get_event(db, event_id)
+        if not event:
+            raise HttpError(404, "EVENT_NOT_FOUND", "Событие не найдено")
+        if not self.event_belongs_to_organizer(event, org):
+            raise HttpError(403, "FORBIDDEN", "Нет доступа к событию")
+        participant = db.execute(
+            "SELECT * FROM participants WHERE event_id=? AND participant_id=?",
+            (event_id, participant_id),
+        ).fetchone()
+        if not participant:
+            raise HttpError(404, "PARTICIPANT_NOT_FOUND", "Участник не найден")
+        if status == "ON_COURSE":
+            db.execute(
+                "UPDATE participants SET status=?,actual_start_time=COALESCE(NULLIF(actual_start_time,''),?) WHERE event_id=? AND participant_id=?",
+                (status, utc_now(), event_id, participant_id),
+            )
+        else:
+            db.execute(
+                "UPDATE participants SET status=? WHERE event_id=? AND participant_id=?",
+                (status, event_id, participant_id),
+            )
+        db.execute(
+            "UPDATE team_entries SET status=? WHERE event_id=? AND participant_id=?",
+            (status, event_id, participant_id),
+        )
+        updated = db.execute(
+            "SELECT * FROM participants WHERE event_id=? AND participant_id=?",
+            (event_id, participant_id),
+        ).fetchone()
+        return row_to_dict(updated)
+
     def organizer_mobile_timing_links(self, db: sqlite3.Connection, event: Dict[str, Any]) -> List[Dict[str, Any]]:
         event_id = event["event_id"]
         rows = rows_to_dicts(db.execute("SELECT * FROM event_stages WHERE event_id=? AND is_active=1 ORDER BY sequence,stage_code", (event_id,)).fetchall())
@@ -2487,6 +2525,13 @@ class Handler(BaseHTTPRequestHandler):
                     data["organizer_id"] = org["organizer_id"]
                     event = self.create_or_update_event(db, data)
                     self.send_json({"ok": True, "event": event, "event_qr": self.event_qr_payload(event), "events": self.organizer_mobile_events(db, org)})
+                    return
+
+                if path == "/api/organizer/mobile/participant/status":
+                    token = str(data.get("organizer_token") or self.token(query, data) or "")
+                    org = self.require_mobile_organizer(db, token)
+                    updated = self.organizer_mobile_set_participant_status(db, org, data)
+                    self.send_json({"ok": True, "participant": updated})
                     return
 
                 if path == "/api/events":
