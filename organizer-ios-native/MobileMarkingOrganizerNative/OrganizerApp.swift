@@ -44,6 +44,7 @@ struct LiveParticipant: Codable, Identifiable {
     let groupName: String?
     let organization: String?
     let courseId: String?
+    let plannedStartTime: String?
     let birthYear: String?
     let gender: String?
     let chipNumber: String?
@@ -69,6 +70,7 @@ struct LiveParticipant: Codable, Identifiable {
         case groupName = "group_name"
         case organization, status
         case courseId = "course_id"
+        case plannedStartTime = "planned_start_time"
         case birthYear = "birth_year"; case gender; case chipNumber = "chip_number"; case qualification
         case actualStartTime = "actual_start_time"
         case firstMarkTime = "first_mark_time"
@@ -208,6 +210,7 @@ struct CourseResponse: Codable { let course: OrganizerCourse }
 struct CourseControlResponse: Codable { let courseControl: OrganizerCourseControl; enum CodingKeys: String, CodingKey { case courseControl = "course_control" } }
 struct ParticipantImportResponse: Codable { let created: Int; let updated: Int; let total: Int }
 struct GroupCourseResponse: Codable { let setting: OrganizerGroupCourseSetting; let updatedParticipants: Int; enum CodingKeys: String, CodingKey { case setting; case updatedParticipants = "updated_participants" } }
+struct StartProtocolResponse: Codable { let updated: Int; let firstStart: String; let lastStart: String; enum CodingKeys: String, CodingKey { case updated; case firstStart = "first_start"; case lastStart = "last_start" } }
 struct APIErrorResponse: Codable { let message: String? }
 
 enum OrganizerAPIError: LocalizedError {
@@ -355,6 +358,13 @@ struct OrganizerAPI {
         ])
     }
 
+    func generateStartProtocol(token: String, eventId: String, participantIds: [String], startAt: String, intervalSeconds: Int) async throws -> StartProtocolResponse {
+        try await request("/api/organizer/mobile/start-protocol/generate", method: "POST", body: [
+            "organizer_token": token, "event_id": eventId, "participant_ids": participantIds,
+            "start_at": startAt, "interval_seconds": intervalSeconds
+        ])
+    }
+
     func placeControl(token: String, event: OrganizerEvent, cp: OrganizerControlPoint, location: CLLocation) async throws {
         let _: ControlPointResponse = try await request("/api/organizer/mobile/control-points/place", method: "POST", body: [
             "organizer_token": token, "event_id": event.eventId, "cp_id": cp.cpId,
@@ -484,6 +494,19 @@ final class OrganizerStore: ObservableObject {
             _ = try await OrganizerAPI(baseURL: serverURL).setGroupCourse(token: token, eventId: event.eventId, groupName: groupName, courseId: courseId)
             await loadResults(event: event); isLoading = false; return true
         } catch { errorMessage = error.localizedDescription; isLoading = false; return false }
+    }
+
+    func generateStartProtocol(event: OrganizerEvent, participants: [LiveParticipant], startAt: Date, intervalSeconds: Int) async -> StartProtocolResponse? {
+        isLoading = true; errorMessage = ""
+        do {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withColonSeparatorInTimeZone]
+            let result = try await OrganizerAPI(baseURL: serverURL).generateStartProtocol(
+                token: token, eventId: event.eventId, participantIds: participants.map(\.participantId),
+                startAt: formatter.string(from: startAt), intervalSeconds: intervalSeconds
+            )
+            await loadResults(event: event); isLoading = false; return result
+        } catch { errorMessage = error.localizedDescription; isLoading = false; return nil }
     }
 
     func setStatus(_ status: String, participant: LiveParticipant, event: OrganizerEvent) async -> Bool {
@@ -727,6 +750,11 @@ struct EventOperationsView: View {
                         HStack { Text("Группы и дистанции"); Spacer(); Text("\(Set(store.participants.compactMap { $0.groupName?.isEmpty == false ? $0.groupName : nil }).count)").font(.headline) }
                     } icon: { Image(systemName: "person.3.sequence.fill").foregroundStyle(.indigo) }
                 }
+                NavigationLink { StartProtocolView(event: event) } label: {
+                    Label {
+                        HStack { Text("Стартовый протокол"); Spacer(); Text("\(store.participants.filter { $0.plannedStartTime?.isEmpty == false }.count)").font(.headline) }
+                    } icon: { Image(systemName: "clock.badge.checkmark.fill").foregroundStyle(.purple) }
+                }
             }
             Section("Участники") {
                 ForEach(filtered) { participant in
@@ -918,6 +946,81 @@ struct GroupCourseAssignmentsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await store.loadResults(event: event) }
         .overlay { if store.isLoading { ProgressView().padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14)) } }
+    }
+}
+
+struct StartProtocolView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    let event: OrganizerEvent
+    @State private var firstStart = Date().addingTimeInterval(3600)
+    @State private var intervalSeconds = 60
+    @State private var selectedCourse = ""
+    @State private var order = "BIB"
+    @State private var showingConfirmation = false
+    @State private var result: StartProtocolResponse?
+
+    private var eligible: [LiveParticipant] {
+        let terminal = Set(["DNF", "DSQ", "BLOCKED", "FINISHED"])
+        let filtered = store.participants.filter { participant in
+            !participant.started && !terminal.contains(participant.status ?? "") && (selectedCourse.isEmpty || participant.courseId == selectedCourse)
+        }
+        switch order {
+        case "NAME": return filtered.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        case "GROUP": return filtered.sorted {
+            let left = ($0.groupName ?? "", $0.bibNumber ?? Int.max), right = ($1.groupName ?? "", $1.bibNumber ?? Int.max)
+            return left.0 == right.0 ? left.1 < right.1 : left.0.localizedStandardCompare(right.0) == .orderedAscending
+        }
+        default: return filtered.sorted { ($0.bibNumber ?? Int.max) < ($1.bibNumber ?? Int.max) }
+        }
+    }
+
+    var body: some View {
+        List {
+            Section("Настройки") {
+                DatePicker("Первый старт", selection: $firstStart)
+                Picker("Интервал", selection: $intervalSeconds) {
+                    Text("30 секунд").tag(30); Text("1 минута").tag(60); Text("2 минуты").tag(120); Text("3 минуты").tag(180)
+                }
+                Picker("Дистанция", selection: $selectedCourse) {
+                    Text("Все дистанции").tag("")
+                    ForEach(store.courses) { Text($0.courseName).tag($0.courseId) }
+                }
+                Picker("Порядок", selection: $order) {
+                    Text("По стартовым номерам").tag("BIB")
+                    Text("По фамилии").tag("NAME")
+                    Text("По группам и номерам").tag("GROUP")
+                }
+            }
+            Section {
+                HStack { Text("Участников"); Spacer(); Text("\(eligible.count)").bold() }
+                if let last = eligible.indices.last { HStack { Text("Последний старт"); Spacer(); Text(time(firstStart.addingTimeInterval(Double(last * intervalSeconds)))).bold() } }
+            } footer: { Text("Уже стартовавшие, дисквалифицированные и заблокированные участники не включаются.") }
+            Section("Предпросмотр") {
+                if eligible.isEmpty { Text("Нет участников для формирования протокола").foregroundStyle(.secondary) }
+                ForEach(Array(eligible.prefix(100).enumerated()), id: \.element.id) { index, participant in
+                    HStack {
+                        Text(time(firstStart.addingTimeInterval(Double(index * intervalSeconds)))).font(.callout.monospacedDigit()).bold().frame(width: 72, alignment: .leading)
+                        VStack(alignment: .leading) { Text("№\(participant.bibNumber ?? 0) \(participant.name)"); Text([participant.groupName, participant.courseId].compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) }
+                    }
+                }
+                if eligible.count > 100 { Text("И ещё \(eligible.count - 100) участников…").foregroundStyle(.secondary) }
+            }
+            if let result { Section { Label("Протокол сохранён для \(result.updated) участников", systemImage: "checkmark.circle.fill").foregroundStyle(.green) } }
+            if !store.errorMessage.isEmpty { Section { Text(store.errorMessage).foregroundStyle(.red) } }
+        }
+        .navigationTitle("Стартовый протокол")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { Button("Сформировать") { showingConfirmation = true }.disabled(eligible.isEmpty || store.isLoading) }
+        .confirmationDialog("Сохранить стартовый протокол?", isPresented: $showingConfirmation, titleVisibility: .visible) {
+            Button("Сохранить для \(eligible.count) участников") { Task { result = await store.generateStartProtocol(event: event, participants: eligible, startAt: firstStart, intervalSeconds: intervalSeconds) } }
+            Button("Отмена", role: .cancel) { }
+        } message: { Text("Текущие плановые времена выбранных участников будут заменены.") }
+        .overlay { if store.isLoading { ProgressView().padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14)) } }
+    }
+
+    private func time(_ date: Date) -> String {
+        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "ru_RU"); formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: date)
     }
 }
 
@@ -1245,6 +1348,7 @@ struct ParticipantDetailView: View {
                     Section("Данные с дистанции") {
                         LabeledContent("Отметки КП", value: "\(participant.marksCount ?? 0)")
                         LabeledContent("GPS-точки", value: "\(participant.trackPointsCount ?? 0)")
+                        LabeledContent("Плановый старт", value: participant.plannedStartTime ?? "—")
                         LabeledContent("Старт", value: participant.actualStartTime ?? participant.firstMarkTime ?? "—")
                         LabeledContent("Финиш", value: participant.finishTime ?? "—")
                     }

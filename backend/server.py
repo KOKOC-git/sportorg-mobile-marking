@@ -1483,6 +1483,36 @@ class Handler(BaseHTTPRequestHandler):
         setting = db.execute("SELECT * FROM group_course_settings WHERE event_id=? AND group_name=?", (event_id, group_name)).fetchone()
         return {"setting": row_to_dict(setting), "updated_participants": int(count or 0)}
 
+    def organizer_mobile_generate_start_protocol(self, db: sqlite3.Connection, org: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
+        event_id = str(data.get("event_id") or "")
+        self.organizer_mobile_owned_event(db, org, event_id)
+        participant_ids = data.get("participant_ids") or []
+        if not isinstance(participant_ids, list) or not participant_ids:
+            raise HttpError(400, "PARTICIPANTS_REQUIRED", "Не выбраны участники для протокола")
+        participant_ids = [str(value or "").strip() for value in participant_ids]
+        if any(not value for value in participant_ids) or len(set(participant_ids)) != len(participant_ids):
+            raise HttpError(400, "BAD_PARTICIPANTS", "Список участников содержит пустые или повторяющиеся значения")
+        start_at = parse_iso(str(data.get("start_at") or ""))
+        if not start_at:
+            raise HttpError(400, "BAD_START_TIME", "Некорректное время первого старта")
+        interval_seconds = to_int(data.get("interval_seconds"), 0)
+        if interval_seconds < 10 or interval_seconds > 3600:
+            raise HttpError(400, "BAD_INTERVAL", "Интервал должен быть от 10 секунд до 60 минут")
+        for participant_id in participant_ids:
+            row = db.execute("SELECT actual_start_time FROM participants WHERE event_id=? AND participant_id=?", (event_id, participant_id)).fetchone()
+            if not row:
+                raise HttpError(400, "PARTICIPANT_NOT_FOUND", "Один из участников не найден в событии")
+            if str(row["actual_start_time"] or ""):
+                raise HttpError(409, "PARTICIPANT_ALREADY_STARTED", "В протокол попал уже стартовавший участник")
+        for index, participant_id in enumerate(participant_ids):
+            planned = start_at + dt.timedelta(seconds=index * interval_seconds)
+            db.execute(
+                "UPDATE participants SET planned_start_time=? WHERE event_id=? AND participant_id=?",
+                (planned.isoformat(), event_id, participant_id),
+            )
+        db.execute("UPDATE events SET start_mode='PROTOCOL_START' WHERE event_id=?", (event_id,))
+        return {"updated": len(participant_ids), "first_start": start_at.isoformat(), "last_start": (start_at + dt.timedelta(seconds=(len(participant_ids) - 1) * interval_seconds)).isoformat()}
+
     def organizer_mobile_issue_marks(self, db: sqlite3.Connection, org: Dict[str, Any], event_id: str) -> List[Dict[str, Any]]:
         event = get_event(db, event_id)
         if not event:
@@ -2761,6 +2791,13 @@ class Handler(BaseHTTPRequestHandler):
                     token = str(data.get("organizer_token") or self.token(query, data) or "")
                     org = self.require_mobile_organizer(db, token)
                     result = self.organizer_mobile_set_group_course(db, org, data)
+                    self.send_json({"ok": True, **result})
+                    return
+
+                if path == "/api/organizer/mobile/start-protocol/generate":
+                    token = str(data.get("organizer_token") or self.token(query, data) or "")
+                    org = self.require_mobile_organizer(db, token)
+                    result = self.organizer_mobile_generate_start_protocol(db, org, data)
                     self.send_json({"ok": True, **result})
                     return
 
