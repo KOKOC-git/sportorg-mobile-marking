@@ -144,6 +144,7 @@ struct LoginResponse: Codable {
 }
 
 struct EventsResponse: Codable { let events: [OrganizerEvent] }
+struct CreateEventResponse: Codable { let event: OrganizerEvent; let events: [OrganizerEvent] }
 struct ResultsResponse: Codable { let participants: [LiveParticipant] }
 struct StatusResponse: Codable { let participant: LiveParticipant }
 struct IssuesResponse: Codable { let marks: [OrganizerMark] }
@@ -195,6 +196,25 @@ struct OrganizerAPI {
         let encoded = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
         let response: EventsResponse = try await request("/api/organizer/mobile/events?token=\(encoded)")
         return response.events
+    }
+
+    func createEvent(token: String, name: String, date: String, location: String, eventType: String, startMode: String, finishCP: String, visibility: String, description: String) async throws -> CreateEventResponse {
+        try await request("/api/organizer/mobile/events/create", method: "POST", body: [
+            "organizer_token": token,
+            "event_name": name,
+            "server_url": normalizedBaseURL,
+            "start_date": date,
+            "location": location,
+            "event_type": eventType,
+            "start_mode": startMode,
+            "finish_cp_id": finishCP,
+            "visibility": visibility,
+            "description": description,
+            "max_course_time_sec": "7200",
+            "after_timeout_behavior": "ACCEPT_WITH_LATE_FLAG",
+            "min_mark_interval_sec": "10",
+            "max_gps_accuracy_m": "100"
+        ])
     }
 
     func results(eventId: String) async throws -> [LiveParticipant] {
@@ -278,6 +298,24 @@ final class OrganizerStore: ObservableObject {
         do { events = try await OrganizerAPI(baseURL: serverURL).events(token: token) }
         catch { errorMessage = error.localizedDescription }
         isLoading = false
+    }
+
+    func createEvent(name: String, date: String, location: String, eventType: String, startMode: String, finishCP: String, visibility: String, description: String) async -> OrganizerEvent? {
+        isLoading = true; errorMessage = ""
+        do {
+            let response = try await OrganizerAPI(baseURL: serverURL).createEvent(
+                token: token, name: name, date: date, location: location,
+                eventType: eventType, startMode: startMode, finishCP: finishCP,
+                visibility: visibility, description: description
+            )
+            events = response.events
+            isLoading = false
+            return response.event
+        } catch {
+            errorMessage = error.localizedDescription
+            isLoading = false
+            return nil
+        }
     }
 
     func loadResults(event: OrganizerEvent) async {
@@ -371,6 +409,7 @@ struct OrganizerLoginView: View {
 struct EventsView: View {
     @EnvironmentObject private var store: OrganizerStore
     @State private var search = ""
+    @State private var showingCreateEvent = false
     var filtered: [OrganizerEvent] { search.isEmpty ? store.events : store.events.filter { ($0.eventName + " " + ($0.location ?? "")).localizedCaseInsensitiveContains(search) } }
     var body: some View {
         NavigationStack {
@@ -384,9 +423,93 @@ struct EventsView: View {
             .navigationDestination(for: OrganizerEvent.self) { EventOperationsView(event: $0) }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("Выйти", role: .destructive) { store.logout() } }
-                ToolbarItem(placement: .topBarTrailing) { Button { Task { await store.refreshEvents() } } label: { Image(systemName: "arrow.clockwise") } }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button { Task { await store.refreshEvents() } } label: { Image(systemName: "arrow.clockwise") }
+                    Button { showingCreateEvent = true } label: { Image(systemName: "plus") }.accessibilityLabel("Создать мероприятие")
+                }
             }
+            .sheet(isPresented: $showingCreateEvent) { CreateEventView() }
             .task { if store.events.isEmpty { await store.refreshEvents() } }
+        }
+    }
+}
+
+struct CreateEventView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var startDate = Date()
+    @State private var hasDate = true
+    @State private var location = ""
+    @State private var eventType = "Ориентирование"
+    @State private var startMode = "SELF_START"
+    @State private var finishCP = "FINISH"
+    @State private var visibility = "PUBLIC"
+    @State private var description = ""
+
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedFinishCP: String { finishCP.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var dateValue: String {
+        guard hasDate else { return "" }
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: startDate)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Основное") {
+                    TextField("Название соревнования", text: $name)
+                    TextField("Город, район или площадка", text: $location)
+                    Picker("Тип", selection: $eventType) {
+                        ForEach(["Ориентирование", "Бег", "Туризм", "Лыжные гонки"], id: \.self) { Text($0) }
+                    }
+                    Toggle("Указать дату", isOn: $hasDate)
+                    if hasDate { DatePicker("Дата старта", selection: $startDate, displayedComponents: .date) }
+                }
+                Section("Проведение") {
+                    Picker("Старт", selection: $startMode) {
+                        Text("Самостарт").tag("SELF_START")
+                        Text("По протоколу").tag("PROTOCOL_START")
+                    }
+                    TextField("Код финишного КП", text: $finishCP).textInputAutocapitalization(.characters)
+                    Picker("Доступ", selection: $visibility) {
+                        Text("Публичное").tag("PUBLIC")
+                        Text("Скрытое").tag("PRIVATE")
+                    }
+                }
+                Section("Описание") {
+                    TextField("Информация для участников", text: $description, axis: .vertical).lineLimit(3...7)
+                }
+                if !store.errorMessage.isEmpty {
+                    Section { Label(store.errorMessage, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("Новое мероприятие")
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(store.isLoading)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() }.disabled(store.isLoading) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Создать") {
+                        Task {
+                            let created = await store.createEvent(
+                                name: trimmedName, date: dateValue,
+                                location: location.trimmingCharacters(in: .whitespacesAndNewlines),
+                                eventType: eventType, startMode: startMode,
+                                finishCP: trimmedFinishCP, visibility: visibility,
+                                description: description.trimmingCharacters(in: .whitespacesAndNewlines)
+                            )
+                            if created != nil { dismiss() }
+                        }
+                    }
+                    .disabled(trimmedName.isEmpty || trimmedFinishCP.isEmpty || store.isLoading)
+                }
+            }
+            .overlay { if store.isLoading { ProgressView().controlSize(.large) } }
         }
     }
 }
