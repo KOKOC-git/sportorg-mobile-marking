@@ -116,6 +116,25 @@ struct GPSParticipant: Codable, Identifiable {
     enum CodingKeys: String, CodingKey { case participantId = "participant_id"; case bibNumber = "bib_number"; case name; case courseId = "course_id"; case color, track }
 }
 
+struct OrganizerControlPoint: Codable, Identifiable {
+    let cpId: String
+    let cpName: String?
+    let lat: Double?
+    let lon: Double?
+    let radiusM: Double?
+    let orderIndex: Int?
+    let isFinish: Int?
+    let placedAt: String?
+    let placementAccuracyM: Double?
+    var id: String { cpId }
+    var isPlaced: Bool { lat != nil && lon != nil }
+    enum CodingKeys: String, CodingKey {
+        case cpId = "cp_id"; case cpName = "cp_name"; case lat, lon
+        case radiusM = "radius_m"; case orderIndex = "order_index"; case isFinish = "is_finish"
+        case placedAt = "placed_at"; case placementAccuracyM = "placement_accuracy_m"
+    }
+}
+
 struct LoginResponse: Codable {
     let organizerToken: String
     let organizer: Organizer
@@ -129,6 +148,7 @@ struct StatusResponse: Codable { let participant: LiveParticipant }
 struct IssuesResponse: Codable { let marks: [OrganizerMark] }
 struct MarkResponse: Codable { let mark: OrganizerMark }
 struct GPSResponse: Codable { let participants: [GPSParticipant] }
+struct EventBundleResponse: Codable { let controlPoints: [OrganizerControlPoint]; enum CodingKeys: String, CodingKey { case controlPoints = "control_points" } }
 struct APIErrorResponse: Codable { let message: String? }
 
 enum OrganizerAPIError: LocalizedError {
@@ -205,6 +225,13 @@ struct OrganizerAPI {
         let response: GPSResponse = try await request("/api/events/\(eventId)/gps/live.json?token=\(token)")
         return response.participants
     }
+
+    func controlPoints(event: OrganizerEvent) async throws -> [OrganizerControlPoint] {
+        let eventId = event.eventId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? event.eventId
+        let token = event.eventToken.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? event.eventToken
+        let response: EventBundleResponse = try await request("/api/events/\(eventId)?token=\(token)")
+        return response.controlPoints
+    }
 }
 
 @MainActor
@@ -217,6 +244,7 @@ final class OrganizerStore: ObservableObject {
     @Published var participants: [LiveParticipant] = []
     @Published var issueMarks: [OrganizerMark] = []
     @Published var gpsParticipants: [GPSParticipant] = []
+    @Published var controlPoints: [OrganizerControlPoint] = []
     @Published var isLoading = false
     @Published var errorMessage = ""
 
@@ -249,6 +277,7 @@ final class OrganizerStore: ObservableObject {
             participants = try await api.results(eventId: event.eventId)
             issueMarks = try await api.issues(token: token, eventId: event.eventId)
             gpsParticipants = try await api.gps(event: event)
+            controlPoints = try await api.controlPoints(event: event)
         }
         catch { errorMessage = error.localizedDescription }
     }
@@ -280,7 +309,7 @@ final class OrganizerStore: ObservableObject {
     }
 
     func logout() {
-        token = ""; organizer = nil; events = []; participants = []; issueMarks = []; gpsParticipants = []
+        token = ""; organizer = nil; events = []; participants = []; issueMarks = []; gpsParticipants = []; controlPoints = []
         UserDefaults.standard.removeObject(forKey: "organizer.token")
     }
 }
@@ -383,6 +412,11 @@ struct EventOperationsView: View {
                         HStack { Text("GPS-карта"); Spacer(); Text("\(store.gpsParticipants.count)").font(.headline).foregroundStyle(.blue) }
                     } icon: { Image(systemName: "map.fill").foregroundStyle(.blue) }
                 }
+                NavigationLink { ControlPointsView(event: event) } label: {
+                    Label {
+                        HStack { Text("Контрольные пункты"); Spacer(); Text("\(store.controlPoints.filter(\.isPlaced).count)/\(store.controlPoints.count)").font(.headline) }
+                    } icon: { Image(systemName: "mappin.and.ellipse").foregroundStyle(store.controlPoints.allSatisfy(\.isPlaced) ? .green : .orange) }
+                }
             }
             Section("Участники") {
                 ForEach(filtered) { participant in
@@ -411,6 +445,45 @@ struct EventOperationsView: View {
             }
         }
         .task { await store.loadResults(event: event) }
+    }
+}
+
+struct ControlPointsView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    let event: OrganizerEvent
+    @State private var search = ""
+    private var filtered: [OrganizerControlPoint] { search.isEmpty ? store.controlPoints : store.controlPoints.filter { ($0.cpId + " " + ($0.cpName ?? "")).localizedCaseInsensitiveContains(search) } }
+
+    var body: some View {
+        List {
+            Section {
+                HStack {
+                    VStack(alignment: .leading) { Text("\(store.controlPoints.filter(\.isPlaced).count)").font(.title.bold()).foregroundStyle(.green); Text("поставлено").font(.caption).foregroundStyle(.secondary) }
+                    Spacer()
+                    VStack(alignment: .trailing) { Text("\(store.controlPoints.filter { !$0.isPlaced }.count)").font(.title.bold()).foregroundStyle(.orange); Text("без координат").font(.caption).foregroundStyle(.secondary) }
+                }.padding(.vertical, 6)
+            }
+            Section("КП соревнования") {
+                ForEach(filtered.sorted { ($0.orderIndex ?? 999_999) < ($1.orderIndex ?? 999_999) }) { cp in
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack {
+                            Image(systemName: cp.isPlaced ? "checkmark.circle.fill" : "exclamationmark.circle.fill").foregroundStyle(cp.isPlaced ? .green : .orange)
+                            Text("КП \(cp.cpId)").font(.headline)
+                            if cp.isFinish == 1 { Text("ФИНИШ").font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 3).background(.green.opacity(0.15), in: Capsule()).foregroundStyle(.green) }
+                            Spacer(); Text(cp.cpName ?? "").foregroundStyle(.secondary)
+                        }
+                        if cp.isPlaced {
+                            Text(String(format: "%.6f, %.6f", cp.lat ?? 0, cp.lon ?? 0)).font(.caption.monospaced())
+                            HStack { Text("Радиус: \(Int(cp.radiusM ?? 0)) м"); Text("Точность: \(cp.placementAccuracyM.map { String(format: "%.1f м", $0) } ?? "—")") }.font(.caption).foregroundStyle(.secondary)
+                            if let placedAt = cp.placedAt, !placedAt.isEmpty { Text("Поставлен: \(placedAt)").font(.caption2).foregroundStyle(.secondary) }
+                        } else { Text("Координаты постановки не назначены").font(.caption).foregroundStyle(.orange) }
+                    }.padding(.vertical, 5)
+                }
+            }
+        }
+        .navigationTitle("Контрольные пункты")
+        .searchable(text: $search, prompt: "Номер или название КП")
+        .refreshable { await store.loadResults(event: event) }
     }
 }
 
