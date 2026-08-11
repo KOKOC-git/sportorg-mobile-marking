@@ -5004,6 +5004,25 @@ window.addEventListener('online',()=>syncQueue(false));
                 db.execute("DELETE FROM marks WHERE event_id=?", (event_id,))
             return event_id
 
+        if action == "accept_mark":
+            mark_id = form.get("mark_id") or ""
+            mark = db.execute("SELECT flags_json FROM marks WHERE event_id=? AND mark_id=?", (event_id, mark_id)).fetchone()
+            if not mark:
+                raise HttpError(404, "MARK_NOT_FOUND", "Отметка не найдена")
+            try:
+                flags = json.loads(mark["flags_json"] or "[]")
+                if not isinstance(flags, list):
+                    flags = []
+            except Exception:
+                flags = []
+            if "ADMIN_ACCEPTED" not in flags:
+                flags.append("ADMIN_ACCEPTED")
+            db.execute(
+                "UPDATE marks SET status='OK', flags_json=? WHERE event_id=? AND mark_id=?",
+                (json.dumps(flags, ensure_ascii=False), event_id, mark_id),
+            )
+            return event_id
+
         if action == "create_demo_data":
             self.create_demo_data(db, event)
             return event_id
@@ -5597,6 +5616,7 @@ window.addEventListener('online',()=>syncQueue(false));
         out.append("</section>")
 
         out.append("<section id='results-module' class='card module-card tab-panel'><div class='module-head'><div><h2>6. Результаты, GPS и отметки</h2><p class='module-desc'>Экспорт отметок, спорные отметки, последние отметки, live-результаты и GPS-трансляция.</p></div></div>")
+        out.append("<style>.marks-tools{display:grid;grid-template-columns:minmax(220px,1fr) 220px auto;gap:10px;align-items:center;margin:16px 0}.marks-table{min-width:1050px}.marks-table tbody tr:hover td{background:#f8fbff}@media(max-width:700px){.marks-tools{grid-template-columns:1fr}}</style>")
         out.append("<div class='toolbar'>")
         out.append(f"<a class='button primary' target='_blank' href='/public/{urllib.parse.quote(event_id)}'>Публичные live-результаты</a>")
         out.append(f"<a class='button' target='_blank' href='/public/{urllib.parse.quote(event_id)}/map'>GPS-трансляция</a>")
@@ -5620,11 +5640,29 @@ window.addEventListener('online',()=>syncQueue(false));
         out.append("<label class='checkbox'><input type='checkbox' name='replace_marks' value='1'> очистить текущие отметки события перед импортом</label>")
         out.append("<button class='primary' type='submit'>Импортировать XML из текста</button>")
         out.append("</form></details>")
+        out.append("<div class='marks-tools'><input id='marksSearch' type='search' placeholder='Номер, участник или КП'><select id='marksStatus'><option value=''>Все статусы</option><option value='problem'>Только спорные</option><option value='OK'>Только принятые</option></select><span class='muted' id='marksVisibleCount'></span></div>")
         if suspicious:
             out.append("<h3>Спорные отметки</h3>")
-            out.append(self.marks_table(suspicious, compact=False))
+            out.append("<p class='muted'>Проверьте расстояние, точность GPS и флаги. Принятие отметки фиксируется флагом ADMIN_ACCEPTED.</p>")
+            out.append(self.marks_table(suspicious, compact=False, event_id=event_id))
         out.append("<h3>Последние отметки</h3>")
-        out.append(self.marks_table(marks, compact=True))
+        out.append(self.marks_table(marks, compact=True, event_id=event_id))
+        out.append("""<script>
+(function(){
+  const search=document.getElementById('marksSearch'), status=document.getElementById('marksStatus'), count=document.getElementById('marksVisibleCount');
+  if(!search||!status)return;
+  function filterMarks(){
+    const q=search.value.trim().toLowerCase(), wanted=status.value; let visible=0;
+    document.querySelectorAll('.marks-table tbody tr[data-mark]').forEach(row=>{
+      const okSearch=!q||row.dataset.search.includes(q);
+      const okStatus=!wanted||(wanted==='problem'?row.dataset.status!=='OK':row.dataset.status===wanted);
+      const show=okSearch&&okStatus; row.style.display=show?'':'none'; if(show)visible++;
+    });
+    if(count)count.textContent='Показано: '+visible;
+  }
+  search.addEventListener('input',filterMarks); status.addEventListener('change',filterMarks); filterMarks();
+})();
+</script>""")
         out.append("</section>")
 
         out.append("<section id='service-module' class='card module-card tab-panel'><div class='module-head'><div><h2>7. Служебные действия</h2><p class='module-desc'>Очистка данных, демоданные и действия, которые лучше не смешивать с рабочими настройками соревнования.</p></div></div>")
@@ -6060,20 +6098,28 @@ function prepareBulkParticipantsDelete(){
         out.append("</table></div>")
         return "".join(out)
 
-    def marks_table(self, marks: Iterable[sqlite3.Row], compact: bool) -> str:
+    def marks_table(self, marks: Iterable[sqlite3.Row], compact: bool, event_id: str = "") -> str:
         rows = list(marks)
         if not rows:
             return "<p class='muted'>Отметок пока нет.</p>"
-        out = ["<div class='table-wrap'><table><tr><th>№</th><th>ФИО</th><th>КП</th><th>Время</th><th>Тип</th><th>Гео</th><th>Статус</th><th>Флаги</th></tr>"]
+        out = ["<div class='table-wrap'><table class='marks-table'><thead><tr><th>№</th><th>ФИО</th><th>КП</th><th>Время</th><th>Тип</th><th>Гео</th><th>Статус</th><th>Флаги</th><th></th></tr></thead><tbody>"]
         for m in rows:
             fio = " ".join([str(m["last_name"] or ""), str(m["first_name"] or ""), str(m["middle_name"] or "")]).strip()
             status_class = "badge ok" if m["status"] == "OK" else "badge warn"
-            out.append("<tr>")
-            out.append(f"<td>{esc(m['bib_number'])}</td><td>{esc(fio or m['participant_id'])}</td><td><b>{esc(m['cp_id'])}</b></td><td>{esc(m['timestamp_device'])}</td><td>{esc(m['mark_type'])}</td>")
+            search_text = f"{m['bib_number']} {fio} {m['participant_id']} {m['cp_id']}".lower()
+            out.append(f"<tr data-mark='{esc(m['mark_id'])}' data-status='{esc(m['status'])}' data-search='{esc(search_text)}'>")
+            participant_url = f"/public/{urllib.parse.quote(event_id)}/participant/{urllib.parse.quote(str(m['participant_id']))}" if event_id and m["participant_id"] else ""
+            name_html = f"<a class='participant-name' target='_blank' href='{participant_url}'>{esc(fio or m['participant_id'])}</a>" if participant_url else esc(fio or m["participant_id"])
+            out.append(f"<td>{esc(m['bib_number'])}</td><td>{name_html}</td><td><b>{esc(m['cp_id'])}</b></td><td>{esc(m['timestamp_device'])}</td><td>{esc(m['mark_type'])}</td>")
             out.append(f"<td>расст.: {fmt_float(m['distance_to_cp_m'])} м<br>точн.: {fmt_float(m['device_accuracy_m'])} м</td>")
             out.append(f"<td><span class='{status_class}'>{esc(m['status'])}</span></td><td><code>{esc(m['flags_json'])}</code></td>")
+            if m["status"] != "OK" and event_id:
+                out.append("<td><form method='post' action='/admin/action' onsubmit=\"return confirm('Принять спорную отметку как корректную?')\"><input type='hidden' name='action' value='accept_mark'><input type='hidden' name='tab' value='results-module'>")
+                out.append(f"<input type='hidden' name='event_id' value='{esc(event_id)}'><input type='hidden' name='mark_id' value='{esc(m['mark_id'])}'><button class='primary mini' type='submit'>Принять</button></form></td>")
+            else:
+                out.append("<td></td>")
             out.append("</tr>")
-        out.append("</table></div>")
+        out.append("</tbody></table></div>")
         return "".join(out)
 
     def export_csv(self, db: sqlite3.Connection, event_id: str) -> None:
