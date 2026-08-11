@@ -172,6 +172,13 @@ struct OrganizerCourseControl: Codable, Identifiable {
     }
 }
 
+struct OrganizerGroupCourseSetting: Codable, Identifiable {
+    let groupName: String
+    let courseId: String
+    var id: String { groupName }
+    enum CodingKeys: String, CodingKey { case groupName = "group_name"; case courseId = "course_id" }
+}
+
 struct LoginResponse: Codable {
     let organizerToken: String
     let organizer: Organizer
@@ -190,12 +197,17 @@ struct EventBundleResponse: Codable {
     let controlPoints: [OrganizerControlPoint]
     let courses: [OrganizerCourse]
     let courseControls: [OrganizerCourseControl]
-    enum CodingKeys: String, CodingKey { case controlPoints = "control_points"; case courses; case courseControls = "course_controls" }
+    let groupCourseSettings: [OrganizerGroupCourseSetting]
+    enum CodingKeys: String, CodingKey {
+        case controlPoints = "control_points"; case courses; case courseControls = "course_controls"
+        case groupCourseSettings = "group_course_settings"
+    }
 }
 struct ControlPointResponse: Codable { let controlPoint: OrganizerControlPoint; enum CodingKeys: String, CodingKey { case controlPoint = "control_point" } }
 struct CourseResponse: Codable { let course: OrganizerCourse }
 struct CourseControlResponse: Codable { let courseControl: OrganizerCourseControl; enum CodingKeys: String, CodingKey { case courseControl = "course_control" } }
 struct ParticipantImportResponse: Codable { let created: Int; let updated: Int; let total: Int }
+struct GroupCourseResponse: Codable { let setting: OrganizerGroupCourseSetting; let updatedParticipants: Int; enum CodingKeys: String, CodingKey { case setting; case updatedParticipants = "updated_participants" } }
 struct APIErrorResponse: Codable { let message: String? }
 
 enum OrganizerAPIError: LocalizedError {
@@ -337,6 +349,12 @@ struct OrganizerAPI {
         ])
     }
 
+    func setGroupCourse(token: String, eventId: String, groupName: String, courseId: String) async throws -> GroupCourseResponse {
+        try await request("/api/organizer/mobile/groups/course", method: "POST", body: [
+            "organizer_token": token, "event_id": eventId, "group_name": groupName, "course_id": courseId
+        ])
+    }
+
     func placeControl(token: String, event: OrganizerEvent, cp: OrganizerControlPoint, location: CLLocation) async throws {
         let _: ControlPointResponse = try await request("/api/organizer/mobile/control-points/place", method: "POST", body: [
             "organizer_token": token, "event_id": event.eventId, "cp_id": cp.cpId,
@@ -359,6 +377,7 @@ final class OrganizerStore: ObservableObject {
     @Published var controlPoints: [OrganizerControlPoint] = []
     @Published var courses: [OrganizerCourse] = []
     @Published var courseControls: [OrganizerCourseControl] = []
+    @Published var groupCourseSettings: [OrganizerGroupCourseSetting] = []
     @Published var isLoading = false
     @Published var errorMessage = ""
 
@@ -410,7 +429,7 @@ final class OrganizerStore: ObservableObject {
             issueMarks = try await api.issues(token: token, eventId: event.eventId)
             gpsParticipants = try await api.gps(event: event)
             let bundle = try await api.eventBundle(event: event)
-            controlPoints = bundle.controlPoints; courses = bundle.courses; courseControls = bundle.courseControls
+            controlPoints = bundle.controlPoints; courses = bundle.courses; courseControls = bundle.courseControls; groupCourseSettings = bundle.groupCourseSettings
         }
         catch { errorMessage = error.localizedDescription }
     }
@@ -459,6 +478,14 @@ final class OrganizerStore: ObservableObject {
         } catch { errorMessage = error.localizedDescription; isLoading = false; return false }
     }
 
+    func setGroupCourse(event: OrganizerEvent, groupName: String, courseId: String) async -> Bool {
+        isLoading = true; errorMessage = ""
+        do {
+            _ = try await OrganizerAPI(baseURL: serverURL).setGroupCourse(token: token, eventId: event.eventId, groupName: groupName, courseId: courseId)
+            await loadResults(event: event); isLoading = false; return true
+        } catch { errorMessage = error.localizedDescription; isLoading = false; return false }
+    }
+
     func setStatus(_ status: String, participant: LiveParticipant, event: OrganizerEvent) async -> Bool {
         isLoading = true; errorMessage = ""
         do {
@@ -495,7 +522,7 @@ final class OrganizerStore: ObservableObject {
     }
 
     func logout() {
-        token = ""; organizer = nil; events = []; participants = []; issueMarks = []; gpsParticipants = []; controlPoints = []; courses = []; courseControls = []
+        token = ""; organizer = nil; events = []; participants = []; issueMarks = []; gpsParticipants = []; controlPoints = []; courses = []; courseControls = []; groupCourseSettings = []
         UserDefaults.standard.removeObject(forKey: "organizer.token")
     }
 }
@@ -695,6 +722,11 @@ struct EventOperationsView: View {
                         HStack { Text("Дистанции"); Spacer(); Text("\(store.courses.count)").font(.headline).foregroundStyle(.blue) }
                     } icon: { Image(systemName: "point.topleft.down.to.point.bottomright.curvepath").foregroundStyle(.blue) }
                 }
+                NavigationLink { GroupCourseAssignmentsView(event: event) } label: {
+                    Label {
+                        HStack { Text("Группы и дистанции"); Spacer(); Text("\(Set(store.participants.compactMap { $0.groupName?.isEmpty == false ? $0.groupName : nil }).count)").font(.headline) }
+                    } icon: { Image(systemName: "person.3.sequence.fill").foregroundStyle(.indigo) }
+                }
             }
             Section("Участники") {
                 ForEach(filtered) { participant in
@@ -841,6 +873,51 @@ struct CoursesView: View {
         .toolbar { Button { showingCreate = true } label: { Image(systemName: "plus") }.accessibilityLabel("Создать дистанцию") }
         .sheet(isPresented: $showingCreate) { CreateCourseView(event: event) }
         .refreshable { await store.loadResults(event: event) }
+    }
+}
+
+struct GroupCourseAssignmentsView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    let event: OrganizerEvent
+    private var groups: [String] {
+        Array(Set(store.participants.compactMap { participant in
+            guard let group = participant.groupName?.trimmingCharacters(in: .whitespacesAndNewlines), !group.isEmpty else { return nil }
+            return group
+        }).union(store.groupCourseSettings.map(\.groupName))).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+    private func selectedCourse(for group: String) -> String {
+        if let setting = store.groupCourseSettings.first(where: { $0.groupName == group }) { return setting.courseId }
+        let assigned = Set(store.participants.filter { $0.groupName == group }.compactMap { $0.courseId?.isEmpty == false ? $0.courseId : nil })
+        return assigned.count == 1 ? assigned.first! : ""
+    }
+    var body: some View {
+        List {
+            Section {
+                HStack { Label("\(groups.count) групп", systemImage: "person.3"); Spacer(); Text("\(store.participants.filter { $0.groupName?.isEmpty != false }.count) без группы").foregroundStyle(.secondary) }
+            }
+            if groups.isEmpty {
+                Section { Text("Группы появятся после добавления или импорта участников.").foregroundStyle(.secondary) }
+            }
+            ForEach(groups, id: \.self) { group in
+                Section {
+                    Picker("Дистанция", selection: Binding(
+                        get: { selectedCourse(for: group) },
+                        set: { courseId in Task { _ = await store.setGroupCourse(event: event, groupName: group, courseId: courseId) } }
+                    )) {
+                        Text("Не назначена").tag("")
+                        ForEach(store.courses) { Text($0.courseName).tag($0.courseId) }
+                    }
+                    .disabled(store.isLoading)
+                } header: {
+                    HStack { Text(group); Spacer(); Text("\(store.participants.filter { $0.groupName == group }.count) чел.") }
+                }
+            }
+            if !store.errorMessage.isEmpty { Section { Text(store.errorMessage).foregroundStyle(.red) } }
+        }
+        .navigationTitle("Группы и дистанции")
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable { await store.loadResults(event: event) }
+        .overlay { if store.isLoading { ProgressView().padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14)) } }
     }
 }
 

@@ -1469,6 +1469,20 @@ class Handler(BaseHTTPRequestHandler):
                 raise HttpError(exc.status, exc.code, f"Строка {index}: {exc.message}") from exc
         return {"created": created, "updated": updated, "total": len(items)}
 
+    def organizer_mobile_set_group_course(self, db: sqlite3.Connection, org: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
+        event_id = str(data.get("event_id") or "")
+        self.organizer_mobile_owned_event(db, org, event_id)
+        group_name = str(data.get("group_name") or "").strip()
+        course_id = str(data.get("course_id") or "").strip()
+        if not group_name:
+            raise HttpError(400, "GROUP_REQUIRED", "Укажите название группы")
+        if course_id and not get_course(db, event_id, course_id):
+            raise HttpError(400, "COURSE_NOT_FOUND", "Выбранная дистанция не найдена")
+        self.upsert_group_course_setting(db, event_id, group_name, course_id, apply_existing=True)
+        count = db.execute("SELECT COUNT(*) AS c FROM participants WHERE event_id=? AND group_name=?", (event_id, group_name)).fetchone()["c"]
+        setting = db.execute("SELECT * FROM group_course_settings WHERE event_id=? AND group_name=?", (event_id, group_name)).fetchone()
+        return {"setting": row_to_dict(setting), "updated_participants": int(count or 0)}
+
     def organizer_mobile_issue_marks(self, db: sqlite3.Connection, org: Dict[str, Any], event_id: str) -> List[Dict[str, Any]]:
         event = get_event(db, event_id)
         if not event:
@@ -2505,12 +2519,17 @@ class Handler(BaseHTTPRequestHandler):
                                 "SELECT * FROM course_controls WHERE event_id=? ORDER BY course_id, sequence",
                                 (event_id,),
                             ).fetchall()
+                            group_course_settings = db.execute(
+                                "SELECT * FROM group_course_settings WHERE event_id=? ORDER BY group_name",
+                                (event_id,),
+                            ).fetchall()
                             self.send_json({
                                 "ok": True,
                                 "event": event,
                                 "control_points": rows_to_dicts(cps),
                                 "courses": rows_to_dicts(courses),
                                 "course_controls": rows_to_dicts(course_controls),
+                                "group_course_settings": rows_to_dicts(group_course_settings),
                                 "server_time_utc": utc_now(),
                                 "server_time_epoch_ms": utc_epoch_ms(),
                             })
@@ -2736,6 +2755,13 @@ class Handler(BaseHTTPRequestHandler):
                     event = self.organizer_mobile_owned_event(db, org, str(data.get("event_id") or ""))
                     control = self.add_course_control(db, event, data)
                     self.send_json({"ok": True, "course_control": control, **get_course_bundle(db, event["event_id"], str(data.get("course_id") or ""))})
+                    return
+
+                if path == "/api/organizer/mobile/groups/course":
+                    token = str(data.get("organizer_token") or self.token(query, data) or "")
+                    org = self.require_mobile_organizer(db, token)
+                    result = self.organizer_mobile_set_group_course(db, org, data)
+                    self.send_json({"ok": True, **result})
                     return
 
                 if path == "/api/events":
