@@ -39,9 +39,14 @@ struct LiveParticipant: Codable, Identifiable {
     let bibNumber: Int?
     let lastName: String?
     let firstName: String?
+    let middleName: String?
     let groupName: String?
     let organization: String?
     let courseId: String?
+    let birthYear: String?
+    let gender: String?
+    let chipNumber: String?
+    let qualification: String?
     let actualStartTime: String?
     let firstMarkTime: String?
     let finishTime: String?
@@ -59,9 +64,11 @@ struct LiveParticipant: Codable, Identifiable {
         case bibNumber = "bib_number"
         case lastName = "last_name"
         case firstName = "first_name"
+        case middleName = "middle_name"
         case groupName = "group_name"
         case organization, status
         case courseId = "course_id"
+        case birthYear = "birth_year"; case gender; case chipNumber = "chip_number"; case qualification
         case actualStartTime = "actual_start_time"
         case firstMarkTime = "first_mark_time"
         case finishTime = "finish_time"
@@ -265,6 +272,16 @@ struct OrganizerAPI {
         return response.participant
     }
 
+    func saveParticipant(token: String, eventId: String, participantId: String, bib: String, lastName: String, firstName: String, middleName: String, group: String, organization: String, courseId: String, birthYear: String, gender: String, chip: String, qualification: String) async throws -> LiveParticipant {
+        let response: StatusResponse = try await request("/api/organizer/mobile/participants/save", method: "POST", body: [
+            "organizer_token": token, "event_id": eventId, "participant_id": participantId,
+            "bib_number": bib, "last_name": lastName, "first_name": firstName, "middle_name": middleName,
+            "group_name": group, "organization": organization, "course_id": courseId,
+            "birth_year": birthYear, "gender": gender, "chip_number": chip, "qualification": qualification
+        ])
+        return response.participant
+    }
+
     func issues(token: String, eventId: String) async throws -> [OrganizerMark] {
         let tokenValue = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
         let eventValue = eventId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? eventId
@@ -448,6 +465,19 @@ final class OrganizerStore: ObservableObject {
         }
     }
 
+    func saveParticipant(event: OrganizerEvent, participantId: String, bib: String, lastName: String, firstName: String, middleName: String, group: String, organization: String, courseId: String, birthYear: String, gender: String, chip: String, qualification: String) async -> Bool {
+        isLoading = true; errorMessage = ""
+        do {
+            _ = try await OrganizerAPI(baseURL: serverURL).saveParticipant(
+                token: token, eventId: event.eventId, participantId: participantId, bib: bib,
+                lastName: lastName, firstName: firstName, middleName: middleName, group: group,
+                organization: organization, courseId: courseId, birthYear: birthYear,
+                gender: gender, chip: chip, qualification: qualification
+            )
+            await loadResults(event: event); isLoading = false; return true
+        } catch { errorMessage = error.localizedDescription; isLoading = false; return false }
+    }
+
     func logout() {
         token = ""; organizer = nil; events = []; participants = []; issueMarks = []; gpsParticipants = []; controlPoints = []; courses = []; courseControls = []
         UserDefaults.standard.removeObject(forKey: "organizer.token")
@@ -613,6 +643,7 @@ struct EventOperationsView: View {
     @EnvironmentObject private var store: OrganizerStore
     let event: OrganizerEvent
     @State private var search = ""
+    @State private var showingCreateParticipant = false
     private var waiting: Int { store.participants.filter { !$0.started }.count }
     private var course: Int { store.participants.filter { $0.started && !$0.finished }.count }
     private var finished: Int { store.participants.filter(\.finished).count }
@@ -665,6 +696,8 @@ struct EventOperationsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, prompt: "Номер или фамилия")
         .refreshable { await store.loadResults(event: event) }
+        .toolbar { Button { showingCreateParticipant = true } label: { Image(systemName: "person.badge.plus") }.accessibilityLabel("Добавить участника") }
+        .sheet(isPresented: $showingCreateParticipant) { ParticipantEditorView(event: event, participant: nil) }
         .overlay {
             if store.participants.isEmpty && store.errorMessage.isEmpty {
                 VStack(spacing: 10) {
@@ -1089,6 +1122,7 @@ struct ParticipantDetailView: View {
     let participantId: String
     @State private var pendingStatus = ""
     @State private var showConfirmation = false
+    @State private var showingEditor = false
 
     private var participant: LiveParticipant? { store.participants.first { $0.participantId == participantId } }
 
@@ -1138,11 +1172,106 @@ struct ParticipantDetailView: View {
         }
         .navigationTitle("Карточка участника")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar { if participant != nil { Button("Изменить") { showingEditor = true } } }
+        .sheet(isPresented: $showingEditor) { if let participant { ParticipantEditorView(event: event, participant: participant) } }
     }
 
     private func request(_ status: String) { pendingStatus = status; showConfirmation = true }
     private func statusTitle(_ status: String) -> String {
         ["ON_COURSE":"Запустить", "REGISTERED":"Вернуть в заявленные", "DNF":"Установить DNF", "DSQ":"Установить DSQ", "BLOCKED":"Заблокировать"][status] ?? status
+    }
+}
+
+struct ParticipantEditorView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    @Environment(\.dismiss) private var dismiss
+    let event: OrganizerEvent
+    let participantId: String
+    @State private var bib: String
+    @State private var lastName: String
+    @State private var firstName: String
+    @State private var middleName: String
+    @State private var group: String
+    @State private var organization: String
+    @State private var courseId: String
+    @State private var birthYear: String
+    @State private var gender: String
+    @State private var chip: String
+    @State private var qualification: String
+
+    init(event: OrganizerEvent, participant: LiveParticipant?) {
+        self.event = event
+        participantId = participant?.participantId ?? ""
+        _bib = State(initialValue: participant?.bibNumber.map(String.init) ?? "")
+        _lastName = State(initialValue: participant?.lastName ?? "")
+        _firstName = State(initialValue: participant?.firstName ?? "")
+        _middleName = State(initialValue: participant?.middleName ?? "")
+        _group = State(initialValue: participant?.groupName ?? "")
+        _organization = State(initialValue: participant?.organization ?? "")
+        _courseId = State(initialValue: participant?.courseId ?? "")
+        _birthYear = State(initialValue: participant?.birthYear ?? "")
+        _gender = State(initialValue: participant?.gender ?? "")
+        _chip = State(initialValue: participant?.chipNumber ?? "")
+        _qualification = State(initialValue: participant?.qualification ?? "")
+    }
+
+    private var isValid: Bool {
+        !lastName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !firstName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        (bib.isEmpty || (Int(bib) ?? 0) > 0)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Участник") {
+                    TextField("Стартовый номер (автоматически)", text: $bib).keyboardType(.numberPad)
+                    TextField("Фамилия", text: $lastName).textContentType(.familyName)
+                    TextField("Имя", text: $firstName).textContentType(.givenName)
+                    TextField("Отчество", text: $middleName)
+                    TextField("Год рождения", text: $birthYear).keyboardType(.numberPad)
+                    Picker("Пол", selection: $gender) {
+                        Text("Не указан").tag("")
+                        Text("Мужской").tag("M")
+                        Text("Женский").tag("F")
+                    }
+                }
+                Section("Заявка") {
+                    TextField("Группа", text: $group)
+                    TextField("Команда или организация", text: $organization)
+                    Picker("Дистанция", selection: $courseId) {
+                        Text("Не назначена").tag("")
+                        ForEach(store.courses) { Text($0.courseName).tag($0.courseId) }
+                    }
+                    TextField("Квалификация", text: $qualification)
+                    TextField("Номер чипа", text: $chip).keyboardType(.numberPad)
+                }
+                if !store.errorMessage.isEmpty { Section { Label(store.errorMessage, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red) } }
+            }
+            .navigationTitle(participantId.isEmpty ? "Новый участник" : "Редактирование")
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(store.isLoading)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() }.disabled(store.isLoading) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Сохранить") { Task {
+                        let ok = await store.saveParticipant(
+                            event: event, participantId: participantId, bib: bib,
+                            lastName: lastName.trimmingCharacters(in: .whitespacesAndNewlines),
+                            firstName: firstName.trimmingCharacters(in: .whitespacesAndNewlines),
+                            middleName: middleName.trimmingCharacters(in: .whitespacesAndNewlines),
+                            group: group.trimmingCharacters(in: .whitespacesAndNewlines),
+                            organization: organization.trimmingCharacters(in: .whitespacesAndNewlines),
+                            courseId: courseId, birthYear: birthYear, gender: gender,
+                            chip: chip.trimmingCharacters(in: .whitespacesAndNewlines),
+                            qualification: qualification.trimmingCharacters(in: .whitespacesAndNewlines)
+                        )
+                        if ok { dismiss() }
+                    } }.disabled(!isValid || store.isLoading)
+                }
+            }
+            .overlay { if store.isLoading { ProgressView().controlSize(.large) } }
+        }
     }
 }
 

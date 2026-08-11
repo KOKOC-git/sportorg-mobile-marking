@@ -1393,6 +1393,49 @@ class Handler(BaseHTTPRequestHandler):
         ).fetchone()
         return row_to_dict(updated)
 
+    def organizer_mobile_save_participant(self, db: sqlite3.Connection, org: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
+        event_id = str(data.get("event_id") or "")
+        self.organizer_mobile_owned_event(db, org, event_id)
+        first_name = str(data.get("first_name") or "").strip()
+        last_name = str(data.get("last_name") or "").strip()
+        if not first_name or not last_name:
+            raise HttpError(400, "NAME_REQUIRED", "Укажите фамилию и имя участника")
+        course_id = str(data.get("course_id") or "").strip()
+        if course_id and not get_course(db, event_id, course_id):
+            raise HttpError(400, "COURSE_NOT_FOUND", "Выбранная дистанция не найдена")
+        participant_id = str(data.get("participant_id") or "").strip()
+        bib_value = data.get("bib_number")
+        bib = to_int(bib_value, 0) if bib_value not in (None, "") else 0
+        if bib < 0:
+            raise HttpError(400, "BAD_BIB", "Нагрудный номер должен быть больше нуля")
+        if participant_id:
+            current = db.execute("SELECT * FROM participants WHERE event_id=? AND participant_id=?", (event_id, participant_id)).fetchone()
+            if not current:
+                raise HttpError(404, "PARTICIPANT_NOT_FOUND", "Участник не найден")
+            if bib == 0:
+                bib = int(current["bib_number"])
+            duplicate = db.execute("SELECT 1 FROM participants WHERE event_id=? AND bib_number=? AND participant_id!=?", (event_id, bib, participant_id)).fetchone()
+            if duplicate:
+                raise HttpError(409, "BIB_EXISTS", "Этот стартовый номер уже занят")
+            db.execute(
+                """
+                UPDATE participants SET bib_number=?,last_name=?,first_name=?,middle_name=?,group_name=?,organization=?,course_id=?,birth_year=?,gender=?,chip_number=?,qualification=?
+                WHERE event_id=? AND participant_id=?
+                """,
+                (bib, last_name, first_name, str(data.get("middle_name") or "").strip(),
+                 str(data.get("group_name") or "").strip(), str(data.get("organization") or "").strip(), course_id,
+                 str(data.get("birth_year") or "").strip(), str(data.get("gender") or "").strip(),
+                 str(data.get("chip_number") or "").strip(), str(data.get("qualification") or "").strip(), event_id, participant_id),
+            )
+        else:
+            if bib and db.execute("SELECT 1 FROM participants WHERE event_id=? AND bib_number=?", (event_id, bib)).fetchone():
+                raise HttpError(409, "BIB_EXISTS", "Этот стартовый номер уже занят")
+            data["registration_type"] = "ORGANIZER_IOS"
+            data["status"] = "REGISTERED"
+            participant = self.upsert_participant(db, event_id, data, allow_existing=False)
+            participant_id = str(participant["participant_id"])
+        return row_to_dict(db.execute("SELECT * FROM participants WHERE event_id=? AND participant_id=?", (event_id, participant_id)).fetchone())
+
     def organizer_mobile_issue_marks(self, db: sqlite3.Connection, org: Dict[str, Any], event_id: str) -> List[Dict[str, Any]]:
         event = get_event(db, event_id)
         if not event:
@@ -2610,6 +2653,13 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": True, "participant": updated})
                     return
 
+                if path == "/api/organizer/mobile/participants/save":
+                    token = str(data.get("organizer_token") or self.token(query, data) or "")
+                    org = self.require_mobile_organizer(db, token)
+                    participant = self.organizer_mobile_save_participant(db, org, data)
+                    self.send_json({"ok": True, "participant": participant})
+                    return
+
                 if path == "/api/organizer/mobile/marks/accept":
                     token = str(data.get("organizer_token") or self.token(query, data) or "")
                     org = self.require_mobile_organizer(db, token)
@@ -3539,7 +3589,7 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(404, "EVENT_NOT_FOUND", "Соревнование не найдено")
         rows = db.execute(
             """
-            SELECT p.participant_id,p.bib_number,p.last_name,p.first_name,p.middle_name,p.group_name,p.organization,p.course_id,c.course_name,c.session_id,c.session_name,c.session_date,c.session_time,c.session_order,p.planned_start_time,p.actual_start_time,p.status,
+            SELECT p.participant_id,p.bib_number,p.last_name,p.first_name,p.middle_name,p.group_name,p.organization,p.course_id,p.birth_year,p.gender,p.chip_number,p.qualification,c.course_name,c.session_id,c.session_name,c.session_date,c.session_time,c.session_order,p.planned_start_time,p.actual_start_time,p.status,
                    (SELECT MIN(m.timestamp_device) FROM marks m WHERE m.event_id=p.event_id AND m.participant_id=p.participant_id) AS first_mark_time,
                    (SELECT MAX(m.timestamp_device) FROM marks m WHERE m.event_id=p.event_id AND m.participant_id=p.participant_id AND (m.cp_id=COALESCE(NULLIF(c.finish_cp_id,''), e.finish_cp_id) OR m.cp_id=e.finish_cp_id)) AS finish_time,
                    (SELECT COUNT(DISTINCT m.cp_id) FROM marks m WHERE m.event_id=p.event_id AND m.participant_id=p.participant_id) AS marks_count,
