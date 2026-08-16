@@ -1,4 +1,4 @@
-const CACHE='mobilemarking-participant-pwa-v2';
+const CACHE='mobilemarking-participant-pwa-v3';
 const ASSETS=['/participant','/participant/','/participant/index.html','/participant/styles.css','/participant/app.js','/participant/manifest.webmanifest'];
 self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(ASSETS)).then(()=>self.skipWaiting()))});
 self.addEventListener('activate',e=>{e.waitUntil(self.clients.claim())});
