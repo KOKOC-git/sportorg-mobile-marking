@@ -5,8 +5,8 @@
 <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
 <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>1.1</string>
 <key>UILaunchScreen</key><dict/>
 <key>UIBackgroundModes</key><array><string>location</string></array>
 <key>NSCameraUsageDescription</key><string>Камера используется для сканирования QR-кодов подключения.</string>

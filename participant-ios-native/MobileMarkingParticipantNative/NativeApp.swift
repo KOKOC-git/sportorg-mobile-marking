@@ -15,6 +15,15 @@ struct AppState: Codable {
     var actualStartTime: String = ""
     var finishTime: String = ""
     var finishCpId: String = "FINISH"
+    var courseId: String?
+    var courseName: String?
+    var courseType: String?
+    var choiceMode: String?
+    var targetControlCount: Int?
+    var maxCourseTimeSec: Int?
+    var defaultControlScore: Int?
+    var latePenaltyPerStartedMinute: Int?
+    var courseControlScores: [String: Int]?
 }
 
 struct TrackPoint: Codable, Identifiable {
@@ -185,6 +194,7 @@ struct NativeContentView: View {
     private var participantReady: Bool { !store.state.participantId.isEmpty }
     private var onCourse: Bool { store.state.status == "ON_COURSE" }
     private var finished: Bool { store.state.status == "FINISHED" }
+    private var isChoiceCourse: Bool { store.state.courseType == "CHOICE" }
 
     var body: some View {
         NavigationStack {
@@ -276,6 +286,10 @@ struct NativeContentView: View {
                 Spacer(); Image(systemName: "person.fill.checkmark").font(.title).foregroundStyle(.green)
             }
             Divider()
+            if let courseName = store.state.courseName, !courseName.isEmpty {
+                Label(courseName, systemImage: "map").font(.headline)
+            }
+            if isChoiceCourse { choiceCourseStatus }
             if finished {
                 Label("Финиш записан", systemImage: "flag.checkered").foregroundStyle(.green).font(.headline)
                 syncStatus
@@ -292,6 +306,34 @@ struct NativeContentView: View {
                 primaryButton("Начать дистанцию", icon: "play.fill") { startCourse() }
             }
         }
+    }
+
+    private var choiceCourseStatus: some View {
+        let unique = Set(store.markHistory.map(\.cpId)).subtracting([store.state.finishCpId])
+        let scores = store.state.courseControlScores ?? [:]
+        let fallback = store.state.defaultControlScore ?? 1
+        let rawScore = unique.reduce(0) { $0 + (scores[$1] ?? fallback) }
+        let required = store.state.choiceMode == "ALL_CONTROLS" ? scores.count : (store.state.targetControlCount ?? 0)
+        let task = store.state.choiceMode == "ALL_CONTROLS" ? "Соберите все КП в любом порядке" : "Соберите \(required) КП за наименьшее время"
+        let start = ISO8601DateFormatter().date(from: store.state.actualStartTime)
+        let end = ISO8601DateFormatter().date(from: store.state.finishTime) ?? Date()
+        let elapsed = start.map { max(0, Int(end.timeIntervalSince($0))) }
+        let lateSeconds = max(0, (elapsed ?? 0) - (store.state.maxCourseTimeSec ?? Int.max))
+        let lateMinutes = lateSeconds > 0 ? (lateSeconds + 59) / 60 : 0
+        let penaltyPoints = lateMinutes * (store.state.latePenaltyPerStartedMinute ?? 0)
+        return VStack(alignment: .leading, spacing: 8) {
+            Label("Дистанция по выбору", systemImage: "point.3.connected.trianglepath.dotted").font(.headline).foregroundStyle(.blue)
+            Text(task).font(.subheadline)
+            HStack {
+                Label("КП: \(unique.count)\(required > 0 ? "/\(required)" : "")", systemImage: "mappin.and.ellipse")
+                Spacer()
+                Label("\(rawScore) балл.", systemImage: "star.fill")
+            }.font(.subheadline.bold())
+            if let penalty = store.state.latePenaltyPerStartedMinute, penalty > 0 {
+                Text("После контрольного времени: −\(penalty) балл. за каждую начатую минуту.").font(.caption).foregroundStyle(.orange)
+                if lateMinutes > 0 { Text("Опоздание: \(lateMinutes) мин · штраф −\(penaltyPoints) · итог \(rawScore - penaltyPoints) балл.").font(.subheadline.bold()).foregroundStyle(.red) }
+            }
+        }.padding(12).background(Color.blue.opacity(0.07)).clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
     private var syncStatus: some View {
@@ -356,9 +398,22 @@ struct NativeContentView: View {
         let p = (obj["participant"] as? [String: Any]) ?? [:]
         let event = (obj["event"] as? [String: Any]) ?? [:]
         let course = (obj["course"] as? [String: Any]) ?? [:]
+        let controls = (obj["course_controls"] as? [[String: Any]]) ?? []
         if let id = p["participant_id"] as? String { store.state.participantId = id }
         store.state.bibNumber = p["bib_number"] as? Int ?? Int(String(describing: p["bib_number"] ?? "")) ?? 0
         store.state.fullName = [p["last_name"], p["first_name"], p["middle_name"]].compactMap { $0 as? String }.joined(separator: " ")
+        store.state.courseId = p["course_id"] as? String
+        store.state.courseName = course["course_name"] as? String
+        store.state.courseType = course["course_type"] as? String ?? "ORDERED"
+        store.state.choiceMode = course["choice_mode"] as? String
+        store.state.targetControlCount = intValue(course["target_control_count"])
+        store.state.maxCourseTimeSec = intValue(course["max_course_time_sec"])
+        store.state.defaultControlScore = intValue(course["default_control_score"]) ?? 1
+        store.state.latePenaltyPerStartedMinute = intValue(course["late_penalty_per_started_minute"]) ?? 0
+        store.state.courseControlScores = Dictionary(uniqueKeysWithValues: controls.compactMap { control in
+            guard intValue(control["is_finish"]) != 1, let cp = control["cp_id"] as? String else { return nil }
+            return (cp, intValue(control["score_points"]) ?? store.state.defaultControlScore ?? 1)
+        })
         store.state.finishCpId = course["finish_cp_id"] as? String ?? event["finish_cp_id"] as? String ?? "FINISH"
         store.message = store.state.participantId.isEmpty ? "Участник не найден. Проверьте номер." : "Участник подключён. Всё готово к старту."
         working = false
@@ -382,7 +437,7 @@ struct NativeContentView: View {
             store.message = "Это не QR-код контрольного пункта."
             return
         }
-        if store.markHistory.last?.cpId == cpId { store.message = "КП \(cpId) уже был отмечен последним. Повтор не сохранён."; return }
+        if store.markHistory.contains(where: { $0.cpId == cpId }) { store.message = "КП \(cpId) уже отмечен. Повтор не сохранён."; return }
         let timestamp = ISO8601DateFormatter().string(from: Date())
         let id = UUID().uuidString
         store.marks.append(CourseMark(id: id, cpId: cpId, timestampDevice: timestamp, rawJSON: text))
@@ -433,6 +488,11 @@ struct NativeContentView: View {
         if text.localizedCaseInsensitiveContains("not found") { return "Участник с таким номером не найден." }
         if text.localizedCaseInsensitiveContains("connect") || text.localizedCaseInsensitiveContains("offline") { return "Нет связи с сервером. Проверьте интернет и попробуйте снова." }
         return text
+    }
+    func intValue(_ value: Any?) -> Int? {
+        if let number = value as? NSNumber { return number.intValue }
+        if let string = value as? String { return Int(string) }
+        return nil
     }
     func timeOnly(_ iso: String) -> String {
         guard let date = ISO8601DateFormatter().date(from: iso) else { return iso }
