@@ -29,12 +29,14 @@ import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.ArrayAdapter;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Space;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -46,12 +48,14 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.nio.charset.Charset;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
@@ -62,6 +66,7 @@ import java.util.Comparator;
 
 public class MainActivity extends Activity {
     private static final int QR_SCAN_REQUEST = 501;
+    private static final int CSV_IMPORT_REQUEST = 902;
     private SharedPreferences prefs;
     private JudgeDb db;
     private NfcAdapter nfcAdapter;
@@ -77,11 +82,13 @@ public class MainActivity extends Activity {
     private final int C_PRIMARY = Color.rgb(37, 99, 235);
     private final int C_OK = Color.rgb(22, 163, 74);
     private final int C_WARN = Color.rgb(245, 158, 11);
+    private static final String DEFAULT_SERVER_URL = "https://marks.24virtual-tour.ru";
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         setupSystemBars();
         prefs = getSharedPreferences("judge_state", MODE_PRIVATE);
+        migrateDefaultServer();
         db = new JudgeDb(this);
         nfcAdapter = NfcAdapter.getDefaultAdapter(this);
         requestBasicPermissions();
@@ -382,7 +389,7 @@ public class MainActivity extends Activity {
                 data.put("password", password.getText().toString());
                 data.put("device_name", android.os.Build.MODEL);
                 String savedBase = cleanUrl(prefs.getString("server_url", ""));
-                final String baseUrl = savedBase.isEmpty() ? "https://marks.24virtual-tour.ru" : savedBase;
+                final String baseUrl = savedBase.isEmpty() ? DEFAULT_SERVER_URL : savedBase;
                 postJson(baseUrl + "/api/organizer/mobile/login", data, obj -> runOnUiThread(() -> {
                     try {
                         prefs.edit()
@@ -545,17 +552,42 @@ public class MainActivity extends Activity {
         EditText name = input("Название мероприятия");
         EditText date = input("Дата проведения, например 2026-05-17");
         EditText location = input("Место проведения");
+        EditText eventType = input("Тип: Ориентирование, Бег, Туризм");
+        eventType.setText("Ориентирование");
+        EditText startMode = input("Режим старта: SELF_START или PROTOCOL_START");
+        startMode.setText("SELF_START");
+        EditText finishCp = input("Код финишного КП");
+        finishCp.setText("FINISH");
+        EditText visibility = input("Доступ: PUBLIC или PRIVATE");
+        visibility.setText("PUBLIC");
+        EditText description = input("Описание для участников");
+        description.setSingleLine(false);
+        description.setMinLines(3);
         root.addView(name);
         root.addView(date);
         root.addView(location);
+        root.addView(eventType);
+        root.addView(startMode);
+        root.addView(finishCp);
+        root.addView(visibility);
+        root.addView(description);
         btn("Создать", v -> {
             try {
+                if (name.getText().toString().trim().isEmpty() || finishCp.getText().toString().trim().isEmpty()) { toast("Введите название и финишный КП"); return; }
                 JSONObject data = new JSONObject();
                 data.put("event_name", name.getText().toString().trim());
                 data.put("start_date", date.getText().toString().trim());
                 data.put("location", location.getText().toString().trim());
-                data.put("start_mode", "SELF_START");
-                data.put("finish_cp_id", "FINISH");
+                data.put("event_type", eventType.getText().toString().trim());
+                data.put("start_mode", startMode.getText().toString().trim());
+                data.put("finish_cp_id", finishCp.getText().toString().trim());
+                data.put("visibility", visibility.getText().toString().trim());
+                data.put("description", description.getText().toString().trim());
+                data.put("server_url", cleanUrl(prefs.getString("server_url", DEFAULT_SERVER_URL)));
+                data.put("max_course_time_sec", "7200");
+                data.put("after_timeout_behavior", "ACCEPT_WITH_LATE_FLAG");
+                data.put("min_mark_interval_sec", "10");
+                data.put("max_gps_accuracy_m", "100");
                 data.put("organizer_token", prefs.getString("organizer_token", ""));
                 String server = cleanUrl(prefs.getString("server_url", ""));
                 postJson(server + "/api/organizer/mobile/events/create", data, obj -> runOnUiThread(() -> {
@@ -597,13 +629,339 @@ public class MainActivity extends Activity {
         }
 
         btn("Открыть веб-тайминг", v -> showTimingPage());
+        btn("Участники и результаты", v -> showParticipantsPage());
+        btn("Спорные отметки", v -> showIssueMarksPage());
+        btn("Дистанции и контрольные пункты", v -> showStructurePage());
         btn("Начать постановку КП", v -> showPlacementPage());
-        secondaryBtn("GPS / live / веб-панель", v -> showSettingsPage());
+        secondaryBtn("GPS-карта", v -> openWeb(cleanUrl(prefs.getString("server_url", DEFAULT_SERVER_URL)) + "/public/" + prefs.getString("event_id", "") + "/map"));
+        secondaryBtn("Live и настройки", v -> showSettingsPage());
 
         LinearLayout note = card();
         note.addView(text("Участники и стартовый протокол", 17, true));
-        note.addView(muted("В приложении организатора не редактируем участников. Регистрация может идти самостоятельно, а правки стартового протокола лучше делать в веб-панели с ноутбука."));
+        note.addView(muted("Основные действия доступны прямо на Android. Расширенное редактирование дистанций и стартового протокола добавляется следующим этапом."));
         bottomMenu();
+    }
+
+    private void showParticipantsPage() {
+        currentTab = "menu";
+        if (!prefs.contains("organizer_participants_json")) {
+            fetchParticipants();
+            return;
+        }
+        base("Участники");
+        LinearLayout summary = card();
+        summary.addView(text(prefs.getString("event_name", "Мероприятие"), 19, true));
+        summary.addView(muted("Стартовые номера, текущие статусы и данные с дистанции."));
+        btn("Добавить участника", v -> showParticipantEditor(null));
+        secondaryBtn("Импортировать CSV", v -> chooseParticipantCsv());
+        btn("Обновить", v -> fetchParticipants());
+        renderParticipants();
+        secondaryBtn("Назад к мероприятию", v -> showEventMenuPage());
+        bottomMenu();
+    }
+
+    private void fetchParticipants() {
+        String server = cleanUrl(prefs.getString("server_url", DEFAULT_SERVER_URL));
+        String eventId = prefs.getString("event_id", "");
+        getJson(server + "/api/public/events/" + enc(eventId) + "/results", obj -> runOnUiThread(() -> {
+            JSONArray participants = obj.optJSONArray("participants");
+            prefs.edit().putString("organizer_participants_json", participants == null ? "[]" : participants.toString()).apply();
+            showParticipantsPage();
+        }));
+    }
+
+    private void renderParticipants() {
+        try {
+            JSONArray participants = new JSONArray(prefs.getString("organizer_participants_json", "[]"));
+            if (participants.length() == 0) {
+                LinearLayout empty = card();
+                empty.addView(text("Участников пока нет", 17, true));
+                empty.addView(muted("Нажмите «Обновить» или зарегистрируйте участника через приложение участника."));
+                return;
+            }
+            for (int i = 0; i < participants.length(); i++) {
+                JSONObject participant = participants.getJSONObject(i);
+                LinearLayout row = card();
+                String name = participantName(participant);
+                int bib = participant.optInt("bib_number", 0);
+                row.addView(text("№" + bib + "  " + name, 17, true));
+                row.addView(muted("Статус: " + participant.optString("status", "REGISTERED")
+                        + " · КП: " + participant.optInt("marks_count", 0)
+                        + " · GPS: " + participant.optInt("track_points_count", 0)));
+                final JSONObject selected = participant;
+                Button manage = new Button(this);
+                manage.setText("Управление участником");
+                manage.setAllCaps(false);
+                manage.setTextColor(C_PRIMARY);
+                manage.setBackground(bg(Color.WHITE, 14));
+                manage.setOnClickListener(v -> showParticipantActions(selected));
+                row.addView(manage);
+            }
+        } catch (Exception e) {
+            toast("Не удалось показать участников: " + e.getMessage());
+        }
+    }
+
+    private void showParticipantActions(JSONObject participant) {
+        base("Участник");
+        LinearLayout info = card();
+        info.addView(text("№" + participant.optInt("bib_number", 0) + "  " + participantName(participant), 20, true));
+        info.addView(muted("Группа: " + participant.optString("group_name", "—")));
+        info.addView(muted("Дистанция: " + participant.optString("course_id", "—")));
+        info.addView(muted("Статус: " + participant.optString("status", "REGISTERED")));
+        info.addView(muted("Отметки КП: " + participant.optInt("marks_count", 0) + " · GPS-точки: " + participant.optInt("track_points_count", 0)));
+        String participantId = participant.optString("participant_id", "");
+        btn("Редактировать данные", v -> showParticipantEditor(participant));
+        btn("Запустить участника", v -> updateParticipantStatus(participantId, "ON_COURSE"));
+        secondaryBtn("Вернуть в заявленные", v -> updateParticipantStatus(participantId, "REGISTERED"));
+        secondaryBtn("Не финишировал — DNF", v -> updateParticipantStatus(participantId, "DNF"));
+        warnBtn("Дисквалифицировать — DSQ", v -> updateParticipantStatus(participantId, "DSQ"));
+        secondaryBtn("Назад", v -> showParticipantsPage());
+    }
+
+    private void showParticipantEditor(JSONObject participant) {
+        boolean editing = participant != null;
+        base(editing ? "Редактирование" : "Новый участник");
+        LinearLayout form = card();
+        EditText bib = input("Стартовый номер (можно оставить пустым)");
+        EditText last = input("Фамилия");
+        EditText first = input("Имя");
+        EditText middle = input("Отчество");
+        EditText birthYear = input("Год рождения");
+        EditText gender = input("Пол: M или F");
+        EditText group = input("Группа");
+        EditText organization = input("Команда или организация");
+        EditText course = input("Код дистанции");
+        EditText qualification = input("Квалификация");
+        EditText chip = input("Номер чипа");
+        bib.setInputType(InputType.TYPE_CLASS_NUMBER); birthYear.setInputType(InputType.TYPE_CLASS_NUMBER); chip.setInputType(InputType.TYPE_CLASS_NUMBER);
+        if (editing) {
+            bib.setText(participant.optInt("bib_number", 0) > 0 ? String.valueOf(participant.optInt("bib_number")) : "");
+            last.setText(participant.optString("last_name", "")); first.setText(participant.optString("first_name", ""));
+            middle.setText(participant.optString("middle_name", "")); birthYear.setText(participant.optString("birth_year", ""));
+            gender.setText(participant.optString("gender", "")); group.setText(participant.optString("group_name", ""));
+            organization.setText(participant.optString("organization", "")); course.setText(participant.optString("course_id", ""));
+            qualification.setText(participant.optString("qualification", "")); chip.setText(participant.optString("chip_number", ""));
+        }
+        form.addView(bib); form.addView(last); form.addView(first); form.addView(middle); form.addView(birthYear); form.addView(gender);
+        form.addView(group); form.addView(organization); form.addView(course); form.addView(qualification); form.addView(chip);
+        btn("Сохранить", v -> {
+            if (last.getText().toString().trim().isEmpty() || first.getText().toString().trim().isEmpty()) { toast("Введите фамилию и имя"); return; }
+            try {
+                JSONObject data = new JSONObject();
+                data.put("organizer_token", prefs.getString("organizer_token", ""));
+                data.put("event_id", prefs.getString("event_id", ""));
+                data.put("participant_id", editing ? participant.optString("participant_id", "") : "");
+                data.put("bib_number", bib.getText().toString().trim());
+                data.put("last_name", last.getText().toString().trim()); data.put("first_name", first.getText().toString().trim());
+                data.put("middle_name", middle.getText().toString().trim()); data.put("birth_year", birthYear.getText().toString().trim());
+                data.put("gender", gender.getText().toString().trim()); data.put("group_name", group.getText().toString().trim());
+                data.put("organization", organization.getText().toString().trim()); data.put("course_id", course.getText().toString().trim());
+                data.put("qualification", qualification.getText().toString().trim()); data.put("chip_number", chip.getText().toString().trim());
+                postJson(cleanUrl(prefs.getString("server_url", DEFAULT_SERVER_URL)) + "/api/organizer/mobile/participants/save", data,
+                        obj -> runOnUiThread(() -> { toast("Участник сохранён"); fetchParticipants(); }));
+            } catch (Exception e) { toast(e.getMessage()); }
+        });
+        secondaryBtn("Отмена", v -> {
+            if (editing) showParticipantActions(participant);
+            else showParticipantsPage();
+        });
+    }
+
+    private void chooseParticipantCsv() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/*");
+        startActivityForResult(intent, CSV_IMPORT_REQUEST);
+    }
+
+    private void importParticipantCsv(Uri uri) {
+        try (InputStream input = getContentResolver().openInputStream(uri); ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            if (input == null) throw new Exception("Файл не открылся");
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = input.read(buffer)) >= 0) output.write(buffer, 0, read);
+            byte[] bytes = output.toByteArray();
+            String text = new String(bytes, StandardCharsets.UTF_8);
+            if (text.indexOf('\uFFFD') >= 0) text = new String(bytes, Charset.forName("windows-1251"));
+            JSONArray participants = parseParticipantCsv(text);
+            if (participants.length() == 0) throw new Exception("В файле не найдено участников");
+            JSONObject data = new JSONObject();
+            data.put("organizer_token", prefs.getString("organizer_token", ""));
+            data.put("event_id", prefs.getString("event_id", ""));
+            data.put("participants", participants);
+            postJson(cleanUrl(prefs.getString("server_url", DEFAULT_SERVER_URL)) + "/api/organizer/mobile/participants/import", data,
+                    obj -> runOnUiThread(() -> {
+                        toast("Импортировано: " + obj.optInt("total", 0) + " · новых: " + obj.optInt("created", 0) + " · обновлено: " + obj.optInt("updated", 0));
+                        fetchParticipants();
+                    }));
+        } catch (Exception e) {
+            toast("Ошибка CSV: " + e.getMessage());
+        }
+    }
+
+    private JSONArray parseParticipantCsv(String textValue) throws Exception {
+        String text = textValue == null ? "" : textValue.replace("\uFEFF", "");
+        String firstLine = text.split("\\R", 2).length > 0 ? text.split("\\R", 2)[0] : "";
+        char delimiter = countChar(firstLine, ';') >= countChar(firstLine, ',') ? ';' : ',';
+        ArrayList<ArrayList<String>> rows = splitCsv(text, delimiter);
+        while (!rows.isEmpty() && rows.get(0).size() > 0 && rows.get(0).get(0).toLowerCase(Locale.ROOT).startsWith("sep=")) rows.remove(0);
+        if (rows.isEmpty()) throw new Exception("CSV-файл пуст");
+        ArrayList<String> header = rows.get(0);
+        int lastCol = csvColumn(header, "фамилия", "lastname", "last_name");
+        int firstCol = csvColumn(header, "имя", "firstname", "first_name");
+        if (lastCol < 0 || firstCol < 0) throw new Exception("Нужны столбцы «Фамилия» и «Имя»");
+        int bibCol = csvColumn(header, "номер", "стартовыйномер", "bib", "bibnumber", "bib_number");
+        int middleCol = csvColumn(header, "отчество", "middlename", "middle_name");
+        int yearCol = csvColumn(header, "годрождения", "год", "birthyear", "birth_year");
+        int genderCol = csvColumn(header, "пол", "gender");
+        int groupCol = csvColumn(header, "группа", "group", "groupname", "group_name");
+        int organizationCol = csvColumn(header, "команда", "организация", "organization", "team");
+        int courseCol = csvColumn(header, "дистанция", "course", "courseid", "course_id");
+        int qualificationCol = csvColumn(header, "квалификация", "разряд", "qualification");
+        int chipCol = csvColumn(header, "чип", "chip", "chipnumber", "chip_number");
+        JSONArray result = new JSONArray();
+        for (int i = 1; i < rows.size(); i++) {
+            ArrayList<String> row = rows.get(i);
+            String last = csvValue(row, lastCol), first = csvValue(row, firstCol);
+            if (last.isEmpty() && first.isEmpty()) continue;
+            if (last.isEmpty() || first.isEmpty()) throw new Exception("Строка " + (i + 1) + ": нужны фамилия и имя");
+            String bib = csvValue(row, bibCol);
+            if (!bib.isEmpty()) try { if (Integer.parseInt(bib) <= 0) throw new Exception(); } catch (Exception e) { throw new Exception("Строка " + (i + 1) + ": некорректный номер"); }
+            JSONObject p = new JSONObject();
+            p.put("bib_number", bib); p.put("last_name", last); p.put("first_name", first);
+            p.put("middle_name", csvValue(row, middleCol)); p.put("birth_year", csvValue(row, yearCol));
+            p.put("gender", normalizeCsvGender(csvValue(row, genderCol))); p.put("group_name", csvValue(row, groupCol));
+            p.put("organization", csvValue(row, organizationCol)); p.put("course_id", csvValue(row, courseCol));
+            p.put("qualification", csvValue(row, qualificationCol)); p.put("chip_number", csvValue(row, chipCol));
+            result.put(p);
+        }
+        return result;
+    }
+
+    private ArrayList<ArrayList<String>> splitCsv(String text, char delimiter) {
+        ArrayList<ArrayList<String>> rows = new ArrayList<>();
+        ArrayList<String> row = new ArrayList<>();
+        StringBuilder cell = new StringBuilder();
+        boolean quoted = false;
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (ch == '"') {
+                if (quoted && i + 1 < text.length() && text.charAt(i + 1) == '"') { cell.append('"'); i++; }
+                else quoted = !quoted;
+            } else if (ch == delimiter && !quoted) { row.add(cell.toString()); cell.setLength(0); }
+            else if ((ch == '\n' || ch == '\r') && !quoted) {
+                if (ch == '\r' && i + 1 < text.length() && text.charAt(i + 1) == '\n') i++;
+                row.add(cell.toString()); cell.setLength(0);
+                boolean nonEmpty = false; for (String value : row) if (!value.trim().isEmpty()) { nonEmpty = true; break; }
+                if (nonEmpty) rows.add(row);
+                row = new ArrayList<>();
+            } else cell.append(ch);
+        }
+        if (cell.length() > 0 || !row.isEmpty()) { row.add(cell.toString()); rows.add(row); }
+        return rows;
+    }
+
+    private int csvColumn(ArrayList<String> header, String... aliases) {
+        for (int i = 0; i < header.size(); i++) {
+            String normalized = header.get(i).toLowerCase(Locale.ROOT).replace("\uFEFF", "").replace(" ", "").replace("-", "").trim();
+            for (String alias : aliases) if (normalized.equals(alias)) return i;
+        }
+        return -1;
+    }
+
+    private String csvValue(ArrayList<String> row, int column) { return column >= 0 && column < row.size() ? row.get(column).trim() : ""; }
+    private int countChar(String value, char target) { int count = 0; for (int i = 0; i < value.length(); i++) if (value.charAt(i) == target) count++; return count; }
+    private String normalizeCsvGender(String value) {
+        String clean = value.toLowerCase(Locale.ROOT).trim();
+        if (clean.equals("м") || clean.equals("m") || clean.equals("муж") || clean.equals("мужской")) return "M";
+        if (clean.equals("ж") || clean.equals("f") || clean.equals("жен") || clean.equals("женский")) return "F";
+        return "";
+    }
+
+    private void updateParticipantStatus(String participantId, String status) {
+        try {
+            JSONObject data = new JSONObject();
+            data.put("organizer_token", prefs.getString("organizer_token", ""));
+            data.put("event_id", prefs.getString("event_id", ""));
+            data.put("participant_id", participantId);
+            data.put("status", status);
+            postJson(cleanUrl(prefs.getString("server_url", DEFAULT_SERVER_URL)) + "/api/organizer/mobile/participant/status", data,
+                    obj -> runOnUiThread(() -> { toast("Статус обновлён"); fetchParticipants(); }));
+        } catch (Exception e) {
+            toast(e.getMessage());
+        }
+    }
+
+    private void showIssueMarksPage() {
+        currentTab = "menu";
+        if (!prefs.contains("organizer_issue_marks_json")) {
+            fetchIssueMarks();
+            return;
+        }
+        base("Спорные отметки");
+        LinearLayout intro = card();
+        intro.addView(text("Требуют решения", 19, true));
+        intro.addView(muted("Проверьте расстояние до КП и точность GPS перед принятием отметки."));
+        btn("Обновить", v -> fetchIssueMarks());
+        try {
+            JSONArray marks = new JSONArray(prefs.getString("organizer_issue_marks_json", "[]"));
+            if (marks.length() == 0) {
+                LinearLayout empty = card();
+                empty.addView(text("Спорных отметок нет", 17, true));
+            }
+            for (int i = 0; i < marks.length(); i++) {
+                JSONObject mark = marks.getJSONObject(i);
+                LinearLayout row = card();
+                row.addView(text("КП " + mark.optString("cp_id") + " · №" + mark.optInt("bib_number", 0), 17, true));
+                row.addView(muted(participantName(mark)));
+                row.addView(muted("Расстояние: " + mark.optString("distance_to_cp_m", "—") + " м · Точность: " + mark.optString("device_accuracy_m", "—") + " м"));
+                row.addView(muted("Статус: " + mark.optString("status", "REVIEW")));
+                final String markId = mark.optString("mark_id", "");
+                Button accept = new Button(this);
+                accept.setText("Принять отметку");
+                accept.setAllCaps(false);
+                accept.setTextColor(Color.WHITE);
+                accept.setBackground(bg(C_OK, 14));
+                accept.setOnClickListener(v -> acceptIssueMark(markId));
+                row.addView(accept);
+            }
+        } catch (Exception e) {
+            toast(e.getMessage());
+        }
+        secondaryBtn("Назад к мероприятию", v -> showEventMenuPage());
+        bottomMenu();
+    }
+
+    private void fetchIssueMarks() {
+        String server = cleanUrl(prefs.getString("server_url", DEFAULT_SERVER_URL));
+        String token = enc(prefs.getString("organizer_token", ""));
+        String eventId = enc(prefs.getString("event_id", ""));
+        getJson(server + "/api/organizer/mobile/issues?token=" + token + "&event_id=" + eventId, obj -> runOnUiThread(() -> {
+            JSONArray marks = obj.optJSONArray("marks");
+            prefs.edit().putString("organizer_issue_marks_json", marks == null ? "[]" : marks.toString()).apply();
+            showIssueMarksPage();
+        }));
+    }
+
+    private void acceptIssueMark(String markId) {
+        try {
+            JSONObject data = new JSONObject();
+            data.put("organizer_token", prefs.getString("organizer_token", ""));
+            data.put("event_id", prefs.getString("event_id", ""));
+            data.put("mark_id", markId);
+            postJson(cleanUrl(prefs.getString("server_url", DEFAULT_SERVER_URL)) + "/api/organizer/mobile/marks/accept", data,
+                    obj -> runOnUiThread(() -> { toast("Отметка принята"); fetchIssueMarks(); }));
+        } catch (Exception e) {
+            toast(e.getMessage());
+        }
+    }
+
+    private String participantName(JSONObject value) {
+        String explicit = value.optString("name", "").trim();
+        if (!explicit.isEmpty()) return explicit;
+        String combined = (value.optString("last_name", "") + " " + value.optString("first_name", "")).trim();
+        return combined.isEmpty() ? "Участник" : combined;
     }
 
     private void showTimingPage() {
@@ -675,8 +1033,8 @@ public class MainActivity extends Activity {
 
     private void showEventForm() {
         base("Соревнование");
-        EditText server = input("http://192.168.0.10:8080");
-        server.setText(prefs.getString("server_url", "http://127.0.0.1:8080"));
+        EditText server = input(DEFAULT_SERVER_URL);
+        server.setText(prefs.getString("server_url", DEFAULT_SERVER_URL));
         EditText eventName = input("Название соревнования");
         eventName.setText(prefs.getString("event_name", "Тестовое соревнование"));
         EditText eventId = input("event_id, можно оставить пустым");
@@ -744,7 +1102,9 @@ public class MainActivity extends Activity {
         btn("Назад", v -> showHome());
     }
 
-    private void fetchEventBundle() {
+    private void fetchEventBundle() { fetchEventBundle("CP"); }
+
+    private void fetchEventBundle(String destination) {
         if (prefs.getString("event_id", "").isEmpty()) {
             toast("Сначала подключите соревнование");
             showEventForm();
@@ -755,18 +1115,279 @@ public class MainActivity extends Activity {
             try {
                 JSONObject event = obj.getJSONObject("event");
                 JSONArray cps = obj.optJSONArray("control_points");
+                JSONArray courses = obj.optJSONArray("courses");
+                JSONArray courseControls = obj.optJSONArray("course_controls");
+                JSONArray groupSettings = obj.optJSONArray("group_course_settings");
                 prefs.edit()
                         .putString("event_name", event.optString("event_name", prefs.getString("event_name", "")))
                         .putString("finish_cp_id", event.optString("finish_cp_id", prefs.getString("finish_cp_id", "FINISH")))
                         .putString("control_points_json", cps == null ? "[]" : cps.toString())
+                        .putString("courses_json", courses == null ? "[]" : courses.toString())
+                        .putString("course_controls_json", courseControls == null ? "[]" : courseControls.toString())
+                        .putString("group_course_settings_json", groupSettings == null ? "[]" : groupSettings.toString())
                         .putString("last_bundle_sync", isoNow())
                         .apply();
-                toast("Список КП загружен: " + (cps == null ? 0 : cps.length()));
-                showCpChecklist();
+                toast("Структура мероприятия обновлена");
+                if ("COURSES".equals(destination)) showCoursesPage();
+                else if ("STRUCTURE".equals(destination)) showStructurePage();
+                else showCpChecklist();
             } catch (Exception e) {
                 toast(e.getMessage());
             }
         }));
+    }
+
+    private void showStructurePage() {
+        base("Дистанции и КП");
+        LinearLayout intro = card();
+        intro.addView(text(prefs.getString("event_name", "Мероприятие"), 19, true));
+        intro.addView(muted("Создайте контрольные пункты, соберите из них дистанции и задайте порядок прохождения."));
+        btn("Обновить структуру", v -> fetchEventBundle("STRUCTURE"));
+        btn("Контрольные пункты", v -> showCpChecklist());
+        btn("Дистанции", v -> showCoursesPage());
+        secondaryBtn("Группы и дистанции", v -> showGroupAssignmentsPage());
+        secondaryBtn("Стартовый протокол", v -> showStartProtocolPage());
+        secondaryBtn("Назад к мероприятию", v -> showEventMenuPage());
+        bottomMenu();
+    }
+
+    private void showCoursesPage() {
+        base("Дистанции");
+        LinearLayout tools = card();
+        tools.addView(text("Дистанции мероприятия", 19, true));
+        tools.addView(muted("Поддерживаются заданное направление и дистанции по выбору с баллами и штрафом за опоздание."));
+        btn("Создать дистанцию", v -> showCreateCoursePage());
+        secondaryBtn("Обновить", v -> fetchEventBundle("COURSES"));
+        try {
+            JSONArray courses = new JSONArray(prefs.getString("courses_json", "[]"));
+            JSONArray controls = new JSONArray(prefs.getString("course_controls_json", "[]"));
+            if (courses.length() == 0) {
+                LinearLayout empty = card();
+                empty.addView(text("Нет дистанций", 17, true));
+                empty.addView(muted("Создайте первую дистанцию и добавьте в неё КП."));
+            }
+            for (int i = 0; i < courses.length(); i++) {
+                JSONObject course = courses.getJSONObject(i);
+                int count = 0;
+                for (int j = 0; j < controls.length(); j++) if (course.optString("course_id").equals(controls.getJSONObject(j).optString("course_id"))) count++;
+                LinearLayout row = card();
+                row.addView(text(course.optString("course_name", "Дистанция"), 18, true));
+                String type = "CHOICE".equals(course.optString("course_type", "ORDERED")) ? "По выбору" : "Заданное направление";
+                row.addView(muted(type + " · " + count + " КП · Финиш: " + course.optString("finish_cp_id", "не назначен")));
+                final JSONObject selected = course;
+                Button open = new Button(this);
+                open.setText("Открыть дистанцию");
+                open.setAllCaps(false);
+                open.setTextColor(Color.WHITE);
+                open.setBackground(bg(C_PRIMARY, 14));
+                open.setOnClickListener(v -> showCourseDetailPage(selected));
+                row.addView(open);
+            }
+        } catch (Exception e) { toast(e.getMessage()); }
+        secondaryBtn("Назад", v -> showStructurePage());
+        bottomMenu();
+    }
+
+    private void showCreateCoursePage() {
+        base("Новая дистанция");
+        LinearLayout form = card();
+        EditText name = input("Название, например М14");
+        EditText date = input("Дата YYYY-MM-DD");
+        EditText time = input("Время старта HH:MM");
+        EditText finish = input("Финишный КП, например FINISH");
+        EditText maxMinutes = input("Контрольное время, минут");
+        maxMinutes.setInputType(InputType.TYPE_CLASS_NUMBER);
+        maxMinutes.setText("120");
+        Spinner courseType = new Spinner(this);
+        courseType.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"Заданное направление", "По выбору"}));
+        Spinner choiceMode = new Spinner(this);
+        choiceMode.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"Заданное количество КП — на скорость", "Все КП — за контрольное время"}));
+        EditText targetCount = input("Сколько КП нужно собрать"); targetCount.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditText defaultScore = input("Баллы за каждый КП по умолчанию"); defaultScore.setInputType(InputType.TYPE_CLASS_NUMBER); defaultScore.setText("1");
+        EditText latePenalty = input("Штраф за начатую минуту опоздания, баллов"); latePenalty.setInputType(InputType.TYPE_CLASS_NUMBER); latePenalty.setText("0");
+        form.addView(name); form.addView(date); form.addView(time); form.addView(finish); form.addView(maxMinutes);
+        form.addView(text("Формат дистанции", 15, true)); form.addView(courseType); form.addView(choiceMode); form.addView(targetCount); form.addView(defaultScore); form.addView(latePenalty);
+        btn("Создать", v -> {
+            if (name.getText().toString().trim().isEmpty()) { toast("Введите название дистанции"); return; }
+            try {
+                JSONObject data = new JSONObject();
+                data.put("organizer_token", prefs.getString("organizer_token", ""));
+                data.put("event_id", prefs.getString("event_id", ""));
+                data.put("course_name", name.getText().toString().trim());
+                data.put("session_date", date.getText().toString().trim());
+                data.put("session_time", time.getText().toString().trim());
+                data.put("finish_cp_id", finish.getText().toString().trim());
+                int minutes = Integer.parseInt(maxMinutes.getText().toString().trim().isEmpty() ? "0" : maxMinutes.getText().toString().trim());
+                data.put("max_course_time_sec", minutes > 0 ? minutes * 60 : "");
+                boolean choice = courseType.getSelectedItemPosition() == 1;
+                data.put("course_type", choice ? "CHOICE" : "ORDERED");
+                data.put("choice_mode", choiceMode.getSelectedItemPosition() == 1 ? "ALL_CONTROLS" : "TARGET_COUNT");
+                data.put("target_control_count", targetCount.getText().toString().trim());
+                data.put("default_control_score", defaultScore.getText().toString().trim());
+                data.put("late_penalty_per_started_minute", latePenalty.getText().toString().trim());
+                postJson(cleanUrl(prefs.getString("server_url", DEFAULT_SERVER_URL)) + "/api/organizer/mobile/courses/save", data,
+                        obj -> runOnUiThread(() -> { toast("Дистанция создана"); fetchEventBundle("COURSES"); }));
+            } catch (Exception e) { toast(e.getMessage()); }
+        });
+        secondaryBtn("Отмена", v -> showCoursesPage());
+    }
+
+    private void showCourseDetailPage(JSONObject course) {
+        base(course.optString("course_name", "Дистанция"));
+        String courseId = course.optString("course_id", "");
+        LinearLayout params = card();
+        params.addView(text(course.optString("course_name", "Дистанция"), 19, true));
+        params.addView(muted("Код: " + courseId));
+        params.addView(muted("Финиш: " + course.optString("finish_cp_id", "не назначен")));
+        if ("CHOICE".equals(course.optString("course_type", "ORDERED"))) {
+            String task = "ALL_CONTROLS".equals(course.optString("choice_mode")) ? "собрать все КП" : "собрать " + course.optInt("target_control_count") + " КП";
+            params.addView(muted("По выбору: " + task + " · штраф " + course.optInt("late_penalty_per_started_minute") + " балл./мин"));
+        } else params.addView(muted("Заданное направление: строгий порядок КП"));
+        try {
+            JSONArray controls = new JSONArray(prefs.getString("course_controls_json", "[]"));
+            int shown = 0;
+            for (int i = 0; i < controls.length(); i++) {
+                JSONObject control = controls.getJSONObject(i);
+                if (!courseId.equals(control.optString("course_id"))) continue;
+                shown++;
+                LinearLayout row = card();
+                row.addView(text(control.optInt("sequence", shown) + ". КП " + control.optString("cp_id"), 17, true));
+                int score = control.has("score_points") && !control.isNull("score_points") ? control.optInt("score_points") : course.optInt("default_control_score", 1);
+                row.addView(muted(control.optInt("is_finish", 0) == 1 ? "Финиш дистанции" : control.optString("cp_name", "") + " · " + score + " балл."));
+            }
+            if (shown == 0) params.addView(muted("КП ещё не добавлены"));
+        } catch (Exception e) { toast(e.getMessage()); }
+        btn("Добавить следующий КП", v -> showAddCourseControlPage(course));
+        secondaryBtn("Назад к дистанциям", v -> showCoursesPage());
+    }
+
+    private void showAddCourseControlPage(JSONObject course) {
+        base("Добавить КП");
+        LinearLayout form = card();
+        EditText cp = input("Номер КП, например 31");
+        CheckBox finish = new CheckBox(this);
+        finish.setText("Завершает дистанцию");
+        EditText score = input("Стоимость КП, баллов (пусто = по умолчанию)"); score.setInputType(InputType.TYPE_CLASS_NUMBER);
+        form.addView(cp); form.addView(score); form.addView(finish);
+        btn("Добавить", v -> {
+            String cpId = cp.getText().toString().trim();
+            if (cpId.isEmpty()) { toast("Введите номер КП"); return; }
+            try {
+                JSONObject data = new JSONObject();
+                data.put("organizer_token", prefs.getString("organizer_token", ""));
+                data.put("event_id", prefs.getString("event_id", ""));
+                data.put("course_id", course.optString("course_id", ""));
+                data.put("cp_id", cpId);
+                data.put("is_finish", finish.isChecked() ? "1" : "0");
+                data.put("score_points", score.getText().toString().trim());
+                postJson(cleanUrl(prefs.getString("server_url", DEFAULT_SERVER_URL)) + "/api/organizer/mobile/courses/control/add", data,
+                        obj -> runOnUiThread(() -> { toast("КП добавлен"); fetchEventBundle("COURSES"); }));
+            } catch (Exception e) { toast(e.getMessage()); }
+        });
+        secondaryBtn("Отмена", v -> showCourseDetailPage(course));
+    }
+
+    private void showGroupAssignmentsPage() {
+        base("Группы и дистанции");
+        LinearLayout info = card();
+        info.addView(text("Назначение дистанции группе", 19, true));
+        info.addView(muted("Все участники выбранной группы получат указанную дистанцию."));
+        EditText group = input("Название группы");
+        EditText course = input("Код дистанции");
+        info.addView(group); info.addView(course);
+        btn("Назначить", v -> {
+            String groupName = group.getText().toString().trim();
+            String courseId = course.getText().toString().trim();
+            if (groupName.isEmpty() || courseId.isEmpty()) { toast("Введите группу и код дистанции"); return; }
+            try {
+                JSONObject data = new JSONObject();
+                data.put("organizer_token", prefs.getString("organizer_token", ""));
+                data.put("event_id", prefs.getString("event_id", ""));
+                data.put("group_name", groupName);
+                data.put("course_id", courseId);
+                postJson(cleanUrl(prefs.getString("server_url", DEFAULT_SERVER_URL)) + "/api/organizer/mobile/groups/course", data,
+                        obj -> runOnUiThread(() -> {
+                            toast("Дистанция назначена участникам: " + obj.optInt("updated_participants", 0));
+                            prefs.edit().remove("organizer_participants_json").apply();
+                            fetchEventBundle("STRUCTURE");
+                        }));
+            } catch (Exception e) { toast(e.getMessage()); }
+        });
+        try {
+            JSONArray settings = new JSONArray(prefs.getString("group_course_settings_json", "[]"));
+            if (settings.length() > 0) {
+                LinearLayout current = card();
+                current.addView(text("Текущие назначения", 17, true));
+                for (int i = 0; i < settings.length(); i++) {
+                    JSONObject setting = settings.getJSONObject(i);
+                    current.addView(muted(setting.optString("group_name") + " → " + setting.optString("course_id")));
+                }
+            }
+        } catch (Exception ignored) {}
+        secondaryBtn("Назад", v -> showStructurePage());
+    }
+
+    private void showStartProtocolPage() {
+        base("Стартовый протокол");
+        LinearLayout form = card();
+        form.addView(text("Параметры старта", 19, true));
+        form.addView(muted("Время задаётся в ISO-формате с часовым поясом, например 2026-08-12T10:00:00+07:00."));
+        EditText startAt = input("Первый старт");
+        EditText interval = input("Интервал, секунд");
+        interval.setInputType(InputType.TYPE_CLASS_NUMBER);
+        interval.setText("60");
+        form.addView(startAt); form.addView(interval);
+        int eligible = countEligibleParticipants();
+        form.addView(text("Будет включено участников: " + eligible, 16, true));
+        btn("Сформировать протокол", v -> generateStartProtocol(startAt.getText().toString().trim(), interval.getText().toString().trim()));
+        secondaryBtn("Обновить участников", v -> { prefs.edit().remove("organizer_participants_json").apply(); fetchParticipants(); });
+        secondaryBtn("Назад", v -> showStructurePage());
+    }
+
+    private int countEligibleParticipants() {
+        int count = 0;
+        try {
+            JSONArray participants = new JSONArray(prefs.getString("organizer_participants_json", "[]"));
+            for (int i = 0; i < participants.length(); i++) {
+                JSONObject p = participants.getJSONObject(i);
+                String status = p.optString("status", "REGISTERED");
+                boolean terminal = "DNF".equals(status) || "DSQ".equals(status) || "BLOCKED".equals(status) || "FINISHED".equals(status);
+                boolean started = !p.optString("actual_start_time", "").isEmpty() || !p.optString("first_mark_time", "").isEmpty();
+                if (!terminal && !started) count++;
+            }
+        } catch (Exception ignored) {}
+        return count;
+    }
+
+    private void generateStartProtocol(String firstStart, String intervalText) {
+        if (firstStart.isEmpty()) { toast("Введите время первого старта"); return; }
+        try {
+            int seconds = Integer.parseInt(intervalText.isEmpty() ? "60" : intervalText);
+            JSONArray ids = new JSONArray();
+            JSONArray participants = new JSONArray(prefs.getString("organizer_participants_json", "[]"));
+            for (int i = 0; i < participants.length(); i++) {
+                JSONObject p = participants.getJSONObject(i);
+                String status = p.optString("status", "REGISTERED");
+                boolean terminal = "DNF".equals(status) || "DSQ".equals(status) || "BLOCKED".equals(status) || "FINISHED".equals(status);
+                boolean started = !p.optString("actual_start_time", "").isEmpty() || !p.optString("first_mark_time", "").isEmpty();
+                if (!terminal && !started) ids.put(p.optString("participant_id"));
+            }
+            if (ids.length() == 0) { toast("Нет участников для протокола. Сначала обновите список."); return; }
+            JSONObject data = new JSONObject();
+            data.put("organizer_token", prefs.getString("organizer_token", ""));
+            data.put("event_id", prefs.getString("event_id", ""));
+            data.put("participant_ids", ids);
+            data.put("start_at", firstStart);
+            data.put("interval_seconds", seconds);
+            postJson(cleanUrl(prefs.getString("server_url", DEFAULT_SERVER_URL)) + "/api/organizer/mobile/start-protocol/generate", data,
+                    obj -> runOnUiThread(() -> {
+                        toast("Протокол сохранён для " + obj.optInt("updated", 0) + " участников");
+                        prefs.edit().remove("organizer_participants_json").apply();
+                        fetchParticipants();
+                    }));
+        } catch (Exception e) { toast(e.getMessage()); }
     }
 
     private void showCpChecklist() {
@@ -1091,10 +1712,17 @@ public class MainActivity extends Activity {
 
     private void showAdminInfo() {
         base("Панель секретариата");
-        String url = prefs.getString("server_url", "http://127.0.0.1:8080") + "/admin";
+        String url = prefs.getString("server_url", DEFAULT_SERVER_URL) + "/admin";
         root.addView(text(url, 18, true));
         root.addView(text("Этот адрес открывается в браузере. Постановщик может работать офлайн, а после связи выгрузить координаты через кнопку синхронизации.", 16, false));
         btn("Назад", v -> showHome());
+    }
+
+    private void migrateDefaultServer() {
+        String saved = prefs.getString("server_url", "");
+        if (saved.isEmpty() || "http://127.0.0.1:8080".equals(saved) || "http://localhost:8080".equals(saved)) {
+            prefs.edit().putString("server_url", DEFAULT_SERVER_URL).apply();
+        }
     }
 
     private void startQrScan(String mode, String prompt) {
@@ -1127,6 +1755,10 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == CSV_IMPORT_REQUEST) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) importParticipantCsv(data.getData());
+            return;
+        }
         if (requestCode != QR_SCAN_REQUEST || data == null) return;
         if (resultCode == RESULT_OK) {
             handleScanPayload(data.getStringExtra("qr_contents"), "QR");

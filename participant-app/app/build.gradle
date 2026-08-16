@@ -7,8 +7,8 @@ android {
         applicationId 'ru.mobilemarking.participant'
         minSdk 26
         targetSdk 35
-        versionCode 5
-        versionName "1.3-high-accuracy-gps"
+        versionCode 6
+        versionName "1.4-ios-parity"
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

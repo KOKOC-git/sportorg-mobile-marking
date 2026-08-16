@@ -430,6 +430,11 @@ def init_db() -> None:
                 session_order INTEGER NOT NULL DEFAULT 0,
                 finish_cp_id TEXT DEFAULT '',
                 max_course_time_sec INTEGER DEFAULT NULL,
+                course_type TEXT NOT NULL DEFAULT 'ORDERED',
+                choice_mode TEXT NOT NULL DEFAULT 'TARGET_COUNT',
+                target_control_count INTEGER DEFAULT NULL,
+                default_control_score INTEGER NOT NULL DEFAULT 1,
+                late_penalty_per_started_minute INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 PRIMARY KEY(event_id, course_id),
                 FOREIGN KEY(event_id) REFERENCES events(event_id) ON DELETE CASCADE
@@ -443,6 +448,7 @@ def init_db() -> None:
                 cp_id TEXT NOT NULL,
                 min_time_from_previous_sec INTEGER DEFAULT NULL,
                 is_finish INTEGER NOT NULL DEFAULT 0,
+                score_points INTEGER DEFAULT NULL,
                 created_at TEXT NOT NULL,
                 UNIQUE(event_id, course_id, sequence),
                 UNIQUE(event_id, course_id, cp_id),
@@ -678,9 +684,18 @@ def init_db() -> None:
             "session_date": "ALTER TABLE courses ADD COLUMN session_date TEXT DEFAULT ''",
             "session_time": "ALTER TABLE courses ADD COLUMN session_time TEXT DEFAULT ''",
             "session_order": "ALTER TABLE courses ADD COLUMN session_order INTEGER NOT NULL DEFAULT 0",
+            "course_type": "ALTER TABLE courses ADD COLUMN course_type TEXT NOT NULL DEFAULT 'ORDERED'",
+            "choice_mode": "ALTER TABLE courses ADD COLUMN choice_mode TEXT NOT NULL DEFAULT 'TARGET_COUNT'",
+            "target_control_count": "ALTER TABLE courses ADD COLUMN target_control_count INTEGER DEFAULT NULL",
+            "default_control_score": "ALTER TABLE courses ADD COLUMN default_control_score INTEGER NOT NULL DEFAULT 1",
+            "late_penalty_per_started_minute": "ALTER TABLE courses ADD COLUMN late_penalty_per_started_minute INTEGER NOT NULL DEFAULT 0",
         }.items():
             if col not in course_cols:
                 db.execute(ddl)
+
+        course_control_cols = {r[1] for r in db.execute("PRAGMA table_info(course_controls)").fetchall()}
+        if "score_points" not in course_control_cols:
+            db.execute("ALTER TABLE course_controls ADD COLUMN score_points INTEGER DEFAULT NULL")
 
         stage_cols = {r[1] for r in db.execute("PRAGMA table_info(event_stages)").fetchall()}
         if "judge_token" not in stage_cols:
@@ -809,6 +824,55 @@ def get_course_bundle(db: sqlite3.Connection, event_id: str, course_id: str) -> 
     return {
         "course": course,
         "course_controls": get_course_controls(db, event_id, course_id) if course else [],
+    }
+
+
+def choice_course_result(
+    db: sqlite3.Connection,
+    event: Dict[str, Any],
+    participant: Dict[str, Any],
+    course: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Calculate rogaining/score-style result using unique, non-finish controls."""
+    controls = get_course_controls(db, event["event_id"], course["course_id"])
+    scoring = {
+        str(c["cp_id"]): int(c.get("score_points") if c.get("score_points") is not None else course.get("default_control_score") or 1)
+        for c in controls
+        if not int(c.get("is_finish") or 0)
+    }
+    rows = db.execute(
+        """
+        SELECT cp_id, MIN(timestamp_device) AS timestamp_device
+        FROM marks
+        WHERE event_id=? AND participant_id=? AND COALESCE(status,'')<>'REJECTED'
+        GROUP BY cp_id
+        """,
+        (event["event_id"], participant["participant_id"]),
+    ).fetchall()
+    collected = [str(r["cp_id"]) for r in rows if str(r["cp_id"]) in scoring]
+    raw_score = sum(scoring[cp_id] for cp_id in collected)
+    mode = str(course.get("choice_mode") or "TARGET_COUNT").upper()
+    required = int(course.get("target_control_count") or 0) if mode == "TARGET_COUNT" else len(scoring)
+    requirement_met = len(collected) >= required if required > 0 else False
+    elapsed = participant.get("result_seconds")
+    limit = course.get("max_course_time_sec")
+    if limit in (None, ""):
+        limit = event.get("max_course_time_sec")
+    late_seconds = max(0, int(elapsed) - int(limit or 0)) if elapsed is not None and int(limit or 0) > 0 else 0
+    late_minutes = int(math.ceil(late_seconds / 60.0)) if late_seconds else 0
+    penalty = late_minutes * int(course.get("late_penalty_per_started_minute") or 0)
+    return {
+        "course_type": "CHOICE",
+        "choice_mode": mode,
+        "required_controls_count": required,
+        "collected_controls_count": len(collected),
+        "collected_control_ids": collected,
+        "raw_score": raw_score,
+        "late_seconds": late_seconds,
+        "late_started_minutes": late_minutes,
+        "penalty_points": penalty,
+        "score": raw_score - penalty,
+        "requirement_met": requirement_met,
     }
 
 
@@ -989,6 +1053,7 @@ def validate_mark(db: sqlite3.Connection, event: Dict[str, Any], mark: Dict[str,
     current_course_control: Optional[Dict[str, Any]] = None
 
     if course_controls:
+        is_choice_course = str((course or {}).get("course_type") or "ORDERED").upper() == "CHOICE"
         for c in course_controls:
             if str(c.get("cp_id")) == cp_id:
                 current_course_control = c
@@ -1020,7 +1085,7 @@ def validate_mark(db: sqlite3.Connection, event: Dict[str, Any], mark: Dict[str,
                 """,
                 (course_id, event["event_id"], participant_id, timestamp_device),
             ).fetchone()
-            if not already:
+            if not already and not is_choice_course:
                 if prev_course_mark is None:
                     if seq != 1:
                         flags.append("CP_ORDER_WRONG")
@@ -3098,10 +3163,22 @@ class Handler(BaseHTTPRequestHandler):
         if not session_id:
             session_id = slugify_id("_".join([session_date, session_time, session_name or course_name]), "session")
 
+        course_type = str(data.get("course_type") or "ORDERED").strip().upper()
+        if course_type not in ("ORDERED", "CHOICE"):
+            raise HttpError(400, "BAD_COURSE_TYPE", "Тип дистанции должен быть ORDERED или CHOICE")
+        choice_mode = str(data.get("choice_mode") or "TARGET_COUNT").strip().upper()
+        if choice_mode not in ("TARGET_COUNT", "ALL_CONTROLS"):
+            raise HttpError(400, "BAD_CHOICE_MODE", "Режим выбора должен быть TARGET_COUNT или ALL_CONTROLS")
+        target_control_count = to_int(data.get("target_control_count"), 0)
+        if course_type == "CHOICE" and choice_mode == "TARGET_COUNT" and target_control_count <= 0:
+            raise HttpError(400, "TARGET_COUNT_REQUIRED", "Укажите количество КП, которое нужно собрать")
+        default_control_score = max(0, to_int(data.get("default_control_score"), 1))
+        late_penalty = max(0, to_int(data.get("late_penalty_per_started_minute"), 0))
+
         db.execute(
             """
-            INSERT INTO courses(event_id,course_id,course_name,session_id,session_name,session_date,session_time,session_order,finish_cp_id,max_course_time_sec,created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?)
+            INSERT INTO courses(event_id,course_id,course_name,session_id,session_name,session_date,session_time,session_order,finish_cp_id,max_course_time_sec,course_type,choice_mode,target_control_count,default_control_score,late_penalty_per_started_minute,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(event_id,course_id) DO UPDATE SET
               course_name=excluded.course_name,
               session_id=excluded.session_id,
@@ -3110,7 +3187,12 @@ class Handler(BaseHTTPRequestHandler):
               session_time=excluded.session_time,
               session_order=excluded.session_order,
               finish_cp_id=excluded.finish_cp_id,
-              max_course_time_sec=excluded.max_course_time_sec
+              max_course_time_sec=excluded.max_course_time_sec,
+              course_type=excluded.course_type,
+              choice_mode=excluded.choice_mode,
+              target_control_count=excluded.target_control_count,
+              default_control_score=excluded.default_control_score,
+              late_penalty_per_started_minute=excluded.late_penalty_per_started_minute
             """,
             (
                 event_id,
@@ -3123,6 +3205,11 @@ class Handler(BaseHTTPRequestHandler):
                 to_int(data.get("session_order"), 0),
                 str(data.get("finish_cp_id") or ""),
                 to_int(data.get("max_course_time_sec"), 0) if data.get("max_course_time_sec") not in (None, "") else None,
+                course_type,
+                choice_mode,
+                target_control_count if target_control_count > 0 else None,
+                default_control_score,
+                late_penalty,
                 utc_now(),
             ),
         )
@@ -3152,12 +3239,13 @@ class Handler(BaseHTTPRequestHandler):
         is_finish = 1 if str(data.get("is_finish") or "").lower() in ("1", "true", "on", "yes", "да") or data.get("is_finish") is True else 0
         db.execute(
             """
-            INSERT INTO course_controls(event_id,course_id,sequence,cp_id,min_time_from_previous_sec,is_finish,created_at)
-            VALUES(?,?,?,?,?,?,?)
+            INSERT INTO course_controls(event_id,course_id,sequence,cp_id,min_time_from_previous_sec,is_finish,score_points,created_at)
+            VALUES(?,?,?,?,?,?,?,?)
             ON CONFLICT(event_id,course_id,cp_id) DO UPDATE SET
               sequence=excluded.sequence,
               min_time_from_previous_sec=excluded.min_time_from_previous_sec,
-              is_finish=excluded.is_finish
+              is_finish=excluded.is_finish,
+              score_points=excluded.score_points
             """,
             (
                 event_id,
@@ -3166,6 +3254,7 @@ class Handler(BaseHTTPRequestHandler):
                 cp_id,
                 to_int(data.get("min_time_from_previous_sec"), 0) if data.get("min_time_from_previous_sec") not in (None, "") else None,
                 is_finish,
+                max(0, to_int(data.get("score_points"), 0)) if data.get("score_points") not in (None, "") else None,
                 utc_now(),
             ),
         )
@@ -3692,7 +3781,7 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(404, "EVENT_NOT_FOUND", "Соревнование не найдено")
         rows = db.execute(
             """
-            SELECT p.participant_id,p.bib_number,p.last_name,p.first_name,p.middle_name,p.group_name,p.organization,p.course_id,p.birth_year,p.gender,p.chip_number,p.qualification,c.course_name,c.session_id,c.session_name,c.session_date,c.session_time,c.session_order,p.planned_start_time,p.actual_start_time,p.status,
+            SELECT p.participant_id,p.bib_number,p.last_name,p.first_name,p.middle_name,p.group_name,p.organization,p.course_id,p.birth_year,p.gender,p.chip_number,p.qualification,c.course_name,c.session_id,c.session_name,c.session_date,c.session_time,c.session_order,c.course_type,c.choice_mode,c.target_control_count,c.default_control_score,c.late_penalty_per_started_minute,c.max_course_time_sec,p.planned_start_time,p.actual_start_time,p.status,
                    (SELECT MIN(m.timestamp_device) FROM marks m WHERE m.event_id=p.event_id AND m.participant_id=p.participant_id) AS first_mark_time,
                    (SELECT MAX(m.timestamp_device) FROM marks m WHERE m.event_id=p.event_id AND m.participant_id=p.participant_id AND (m.cp_id=COALESCE(NULLIF(c.finish_cp_id,''), e.finish_cp_id) OR m.cp_id=e.finish_cp_id)) AS finish_time,
                    (SELECT COUNT(DISTINCT m.cp_id) FROM marks m WHERE m.event_id=p.event_id AND m.participant_id=p.participant_id) AS marks_count,
@@ -3711,7 +3800,20 @@ class Handler(BaseHTTPRequestHandler):
             start_time = d.get("actual_start_time") or d.get("planned_start_time") or d.get("first_mark_time") or ""
             finish_time = d.get("finish_time") or ""
             d["result_seconds"] = seconds_between(start_time, finish_time) if start_time and finish_time else None
+            if str(d.get("course_type") or "ORDERED").upper() == "CHOICE":
+                course = get_course(db, event_id, str(d.get("course_id") or ""))
+                if course:
+                    d.update(choice_course_result(db, row_to_dict(event), d, course))
             participants.append(d)
+        def result_sort_key(p: Dict[str, Any]) -> Tuple[Any, ...]:
+            course_id = str(p.get("course_id") or "")
+            if str(p.get("course_type") or "ORDERED").upper() != "CHOICE":
+                return (course_id, 0, p.get("result_seconds") is None, p.get("result_seconds") or 10**12, p.get("bib_number") or 0)
+            mode = str(p.get("choice_mode") or "TARGET_COUNT")
+            if mode == "TARGET_COUNT":
+                return (course_id, 1, not bool(p.get("requirement_met")), -(p.get("collected_controls_count") or 0), p.get("result_seconds") or 10**12, -(p.get("score") or 0), p.get("bib_number") or 0)
+            return (course_id, 1, -(p.get("score") or 0), not bool(p.get("requirement_met")), p.get("result_seconds") or 10**12, p.get("bib_number") or 0)
+        participants.sort(key=result_sort_key)
         return {"event": row_to_dict(event), "participants": participants}
 
     def public_track_payload(self, db: sqlite3.Connection, event_id: str, participant_id: str) -> List[Dict[str, Any]]:
@@ -3792,6 +3894,8 @@ class Handler(BaseHTTPRequestHandler):
         rows = []
         for i, p in enumerate(participants, start=1):
             result = fmt_seconds(p.get("result_seconds")) if p.get("result_seconds") is not None else "—"
+            if str(p.get("course_type") or "ORDERED") == "CHOICE":
+                result = f"{esc(p.get('score') or 0)} балл. · {result}"
             name_text = (str(p.get("last_name") or "") + " " + str(p.get("first_name") or "") + " " + str(p.get("middle_name") or "")).strip()
             name = esc(name_text)
             pid = urllib.parse.quote(str(p.get("participant_id") or ""))
@@ -3800,7 +3904,7 @@ class Handler(BaseHTTPRequestHandler):
             status = "Финиш" if p.get("result_seconds") is not None else ("На дистанции" if (p.get("marks_count") or 0) > 0 else "Ожидание")
             status_class = "ok" if status == "Финиш" else ("warn" if status == "На дистанции" else "muted")
             rows.append(
-                f"<tr data-course='{esc(course)}' data-name='{esc((name_text + ' ' + str(p.get('bib_number') or '')).lower())}'><td>{i}</td><td><span class='pill' style='--course:{esc(color)}'>{esc(course)}</span></td><td>{p.get('bib_number') or ''}</td><td><a class='person-link' href='/public/{urllib.parse.quote(event_id)}/participant/{pid}'>{name}</a></td><td>{esc(str(p.get('organization') or '—'))}</td><td><strong>{result}</strong></td><td>{p.get('marks_count') or 0}</td><td>{p.get('track_points_count') or 0}</td><td><span class='status {status_class}'>{status}</span></td></tr>"
+                f"<tr data-course='{esc(course)}' data-name='{esc((name_text + ' ' + str(p.get('bib_number') or '')).lower())}'><td>{i}</td><td><span class='pill' style='--course:{esc(color)}'>{esc(course)}</span></td><td>{p.get('bib_number') or ''}</td><td><a class='person-link' href='/public/{urllib.parse.quote(event_id)}/participant/{pid}'>{name}</a></td><td>{esc(str(p.get('organization') or '—'))}</td><td><strong>{result}</strong></td><td>{p.get('collected_controls_count') if p.get('course_type') == 'CHOICE' else (p.get('marks_count') or 0)}</td><td>{p.get('track_points_count') or 0}</td><td><span class='status {status_class}'>{status}</span></td></tr>"
             )
         courses_opts = "".join([f"<option value='{esc(c)}'>{esc(c)}</option>" for c in course_names])
         latest_json = json_for_script(latest_points)
@@ -5179,6 +5283,11 @@ window.addEventListener('online',()=>syncQueue(false));
                 "session_order": form.get("session_order"),
                 "finish_cp_id": form.get("finish_cp_id"),
                 "max_course_time_sec": form.get("max_course_time_sec"),
+                "course_type": form.get("course_type"),
+                "choice_mode": form.get("choice_mode"),
+                "target_control_count": form.get("target_control_count"),
+                "default_control_score": form.get("default_control_score"),
+                "late_penalty_per_started_minute": form.get("late_penalty_per_started_minute"),
             })
             return event_id
 
@@ -5189,6 +5298,7 @@ window.addEventListener('online',()=>syncQueue(false));
                 "cp_id": form.get("cp_id"),
                 "min_time_from_previous_sec": form.get("min_time_from_previous_sec"),
                 "is_finish": form.get("is_finish"),
+                "score_points": form.get("score_points"),
             })
             return event_id
 
@@ -6092,6 +6202,11 @@ pre{{white-space:pre-wrap;word-break:break-word;text-align:left;font-size:10px;b
         out.append("<label>Дата проведения дистанции<input name='session_date' type='date' required></label>")
         out.append("<label>Время проведения дистанции<input name='session_time' type='time'></label>")
         out.append("<label>Финишный КП<input name='finish_cp_id' placeholder='FINISH'></label>")
+        out.append("<label>Тип дистанции<select name='course_type'><option value='ORDERED'>Заданное направление</option><option value='CHOICE'>По выбору</option></select></label>")
+        out.append("<label>Задача дистанции по выбору<select name='choice_mode'><option value='TARGET_COUNT'>Собрать заданное количество КП быстрее всех</option><option value='ALL_CONTROLS'>Собрать все КП за контрольное время</option></select></label>")
+        out.append("<label>Сколько КП нужно собрать<input name='target_control_count' type='number' min='1' placeholder='только для заданного количества'></label>")
+        out.append("<label>Баллы за КП по умолчанию<input name='default_control_score' type='number' min='0' value='1'></label>")
+        out.append("<label>Штраф за каждую начатую минуту опоздания, баллов<input name='late_penalty_per_started_minute' type='number' min='0' value='0'></label>")
         out.append("<details><summary>Дополнительно: технические ID и порядок</summary>")
         out.append("<p class='muted'>Обычно эти поля заполнять не нужно. ID дистанции и ID блока создаются автоматически из даты, времени и названия.</p>")
         out.append("<label>ID дистанции вручную<input name='course_id' placeholder='оставьте пустым для автосоздания'></label>")
@@ -6128,6 +6243,13 @@ pre{{white-space:pre-wrap;word-break:break-word;text-align:left;font-size:10px;b
             out.append(f"<h3>{esc(course['course_name'])} <code>{esc(course_id)}</code></h3>")
             if session_label:
                 out.append(f"<p class='muted'><b>Блок программы:</b> {esc(session_label)}</p>")
+            course_type = str(course["course_type"] if "course_type" in course.keys() else "ORDERED")
+            if course_type == "CHOICE":
+                mode = str(course["choice_mode"] if "choice_mode" in course.keys() else "TARGET_COUNT")
+                task = (f"собрать {esc(course['target_control_count'] or 0)} КП" if mode == "TARGET_COUNT" else "собрать все КП")
+                out.append(f"<p><b>По выбору:</b> {task}; баллы за КП: {esc(course['default_control_score'] or 0)}; штраф/начатую минуту: {esc(course['late_penalty_per_started_minute'] or 0)} баллов.</p>")
+            else:
+                out.append("<p><b>Заданное направление:</b> КП проходятся строго по порядку.</p>")
             out.append(f"<p class='muted'>Финиш: {esc(course['finish_cp_id'] or event['finish_cp_id'])}; контрольное время: {esc(course['max_course_time_sec'] or 'как в соревновании')}</p>")
             out.append("<form method='post' action='/admin/action' class='grid-form'>")
             out.append("<input type='hidden' name='action' value='add_course_control'><input type='hidden' name='tab' value='courses-module'>")
@@ -6138,6 +6260,7 @@ pre{{white-space:pre-wrap;word-break:break-word;text-align:left;font-size:10px;b
             out.append(cp_options or "<option value=''>Сначала добавьте КП</option>")
             out.append("</select></label>")
             out.append("<label>Мин. время от предыдущего, сек<input name='min_time_from_previous_sec' type='number'></label>")
+            out.append("<label>Стоимость КП, баллов<input name='score_points' type='number' min='0' placeholder='пусто = значение дистанции'></label>")
             out.append("<label class='checkbox'><input name='is_finish' type='checkbox' value='1'> Это финиш дистанции</label>")
             out.append("<div class='form-actions'><button type='submit'>Добавить КП в дистанцию</button></div></form>")
 
@@ -6158,10 +6281,11 @@ pre{{white-space:pre-wrap;word-break:break-word;text-align:left;font-size:10px;b
             if not controls:
                 out.append("<p class='muted'>В этой дистанции пока нет КП.</p>")
             else:
-                out.append("<div class='table-wrap'><table><tr><th>№</th><th>КП</th><th>Мин. время</th><th>Тип</th><th></th></tr>")
+                out.append("<div class='table-wrap'><table><tr><th>№</th><th>КП</th><th>Баллы</th><th>Мин. время</th><th>Тип</th><th></th></tr>")
                 for cc in controls:
                     out.append("<tr>")
-                    out.append(f"<td>{esc(cc['sequence'])}</td><td><b>{esc(cc['cp_id'])}</b></td><td>{esc(cc['min_time_from_previous_sec'] or '')}</td><td>{'Финиш' if cc['is_finish'] else 'Обычный'}</td>")
+                    score = cc['score_points'] if 'score_points' in cc.keys() and cc['score_points'] is not None else course['default_control_score']
+                    out.append(f"<td>{esc(cc['sequence'])}</td><td><b>{esc(cc['cp_id'])}</b></td><td>{esc(score if not cc['is_finish'] else '—')}</td><td>{esc(cc['min_time_from_previous_sec'] or '')}</td><td>{'Финиш' if cc['is_finish'] else 'Обычный'}</td>")
                     out.append("<td><form method='post' action='/admin/action' onsubmit=\"return confirm('Удалить КП из дистанции?')\">")
                     out.append("<input type='hidden' name='action' value='delete_course_control'><input type='hidden' name='tab' value='courses-module'>")
                     out.append(f"<input type='hidden' name='event_id' value='{esc(event_id)}'>")

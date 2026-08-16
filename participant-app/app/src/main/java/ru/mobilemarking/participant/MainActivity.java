@@ -73,8 +73,9 @@ public class MainActivity extends Activity implements LocationListener {
     private static final String STATUS_TIME_EXCEEDED = "TIME_EXCEEDED";
     private static final String STATUS_FINISHED = "FINISHED";
     private static final int QR_SCAN_REQUEST = 501;
+    private static final String DEFAULT_SERVER_URL = "https://marks.24virtual-tour.ru";
 
-    @Override protected void onCreate(Bundle savedInstanceState) { super.onCreate(savedInstanceState); setupSystemBars(); timerHandler = new Handler(Looper.getMainLooper()); prefs = getSharedPreferences("participant_state", MODE_PRIVATE); db = new LocalDb(this); nfcAdapter = NfcAdapter.getDefaultAdapter(this); requestBasicPermissions(); if (!handleDeepLink(getIntent())) route(); }
+    @Override protected void onCreate(Bundle savedInstanceState) { super.onCreate(savedInstanceState); setupSystemBars(); timerHandler = new Handler(Looper.getMainLooper()); prefs = getSharedPreferences("participant_state", MODE_PRIVATE); migrateDefaultServer(); db = new LocalDb(this); nfcAdapter = NfcAdapter.getDefaultAdapter(this); requestBasicPermissions(); if (!handleDeepLink(getIntent())) route(); }
     @Override protected void onResume() { super.onResume(); enableNfcForeground(); startLocationUpdates(); startTrackServiceIfNeeded(); if (courseTimerView != null) startCourseTimer(courseTimerView); }
     @Override protected void onPause() { super.onPause(); pauseCourseTimer(); stopLocationUpdates(); if (nfcAdapter != null) nfcAdapter.disableForegroundDispatch(this); }
     @Override protected void onNewIntent(Intent intent) { super.onNewIntent(intent); setIntent(intent); if (!handleDeepLink(intent)) handleNfcIntent(intent); }
@@ -173,12 +174,33 @@ public class MainActivity extends Activity implements LocationListener {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(18), systemBarHeight("status_bar_height") + dp(18), dp(18), systemBarHeight("navigation_bar_height") + dp(18));
         scroll.addView(root);
-        TextView h = text(title, 26, true);
+        TextView h = text("Участник", 18, true);
         h.setTextColor(Color.parseColor("#1B2A41"));
         h.setGravity(Gravity.CENTER_HORIZONTAL);
         root.addView(h);
-        spacer(8);
+        if (!"Участник".equals(title)) {
+            TextView section = text(title, 13, false);
+            section.setTextColor(Color.parseColor("#68758A"));
+            section.setGravity(Gravity.CENTER_HORIZONTAL);
+            root.addView(section);
+        }
+        spacer(10);
         setContentView(scroll);
+    }
+
+    private void statusHeader(String icon, String title, String subtitle, String color) {
+        TextView symbol = text(icon, 42, false);
+        symbol.setGravity(Gravity.CENTER_HORIZONTAL);
+        symbol.setTextColor(Color.parseColor(color));
+        root.addView(symbol);
+        TextView heading = text(title, 22, true);
+        heading.setGravity(Gravity.CENTER_HORIZONTAL);
+        root.addView(heading);
+        TextView detail = text(subtitle, 14, false);
+        detail.setGravity(Gravity.CENTER_HORIZONTAL);
+        detail.setTextColor(Color.parseColor("#68758A"));
+        root.addView(detail);
+        spacer(8);
     }
     private TextView text(String s, int sp, boolean bold) {
         TextView v = new TextView(this);
@@ -201,10 +223,10 @@ public class MainActivity extends Activity implements LocationListener {
         box.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.WHITE);
-        bg.setCornerRadius(28f);
+        bg.setCornerRadius(dp(20));
         bg.setStroke(2, Color.parseColor("#DCE3EE"));
         box.setBackground(bg);
-        box.setPadding(28, 24, 28, 24);
+        box.setPadding(dp(18), dp(16), dp(18), dp(16));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.setMargins(0, 0, 0, 20);
         box.setLayoutParams(lp);
@@ -230,22 +252,31 @@ public class MainActivity extends Activity implements LocationListener {
     }
     private Button btn(String label, View.OnClickListener listener) { return btn(label, listener, true); }
     private Button btn(String label, View.OnClickListener listener, boolean primary) {
+        Button b = createButton(label, listener, primary);
+        root.addView(b);
+        return b;
+    }
+    private Button cardButton(LinearLayout parent, String label, View.OnClickListener listener, boolean primary) {
+        Button b = createButton(label, listener, primary);
+        parent.addView(b);
+        return b;
+    }
+    private Button createButton(String label, View.OnClickListener listener, boolean primary) {
         Button b = new Button(this);
         b.setText(label);
         b.setAllCaps(false);
         b.setTextSize(16);
         b.setTextColor(primary ? Color.WHITE : Color.parseColor("#1565C0"));
         GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(22f);
+        bg.setCornerRadius(dp(14));
         bg.setColor(primary ? Color.parseColor("#1565C0") : Color.WHITE);
         bg.setStroke(primary ? 0 : 2, Color.parseColor("#1565C0"));
         b.setBackground(bg);
-        b.setPadding(24, 24, 24, 24);
+        b.setPadding(dp(16), dp(14), dp(16), dp(14));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.setMargins(0, 0, 0, 16);
         b.setLayoutParams(lp);
         b.setOnClickListener(listener);
-        root.addView(b);
         return b;
     }
 
@@ -285,34 +316,45 @@ public class MainActivity extends Activity implements LocationListener {
 
     private void showConnectScreen() {
         base("Подключение к соревнованию");
+        statusHeader("⌁", "Готовы к старту?", "Отсканируйте QR-код организатора", "#2563EB");
         LinearLayout info = card();
-        info.addView(text("Подключитесь к соревнованию через QR-код секретариата или введите данные вручную.", 16, false));
-        btn("Сканировать QR соревнования", v -> startQrScan("EVENT", "QR соревнования"));
-        btn("Ввести QR соревнования вручную", v -> showManualQrScreen("EVENT"), false);
+        info.addView(text("Подключение", 18, true));
+        info.addView(text("QR-код выдаёт организатор соревнования.", 14, false));
+        cardButton(info, "Сканировать QR-код", v -> startQrScan("EVENT", "QR соревнования"), true);
+        cardButton(info, "Ввести QR вручную", v -> showManualQrScreen("EVENT"), false);
         LinearLayout manual = card();
         manual.addView(text("Ручное подключение", 18, true));
         manual.addView(text("Используйте этот вариант, если камера временно недоступна.", 14, false));
-        EditText server = input("http://192.168.0.10:8080");
+        EditText server = input(DEFAULT_SERVER_URL);
+        server.setText(prefs.getString("server_url", DEFAULT_SERVER_URL));
         EditText eventId = input("event_id");
         EditText token = input("event_token");
         manual.addView(server);
         manual.addView(eventId);
         manual.addView(token);
-        btn("Сохранить подключение", v -> {
+        cardButton(manual, "Сохранить подключение", v -> {
             prefs.edit().putString("server_url", cleanUrl(server.getText().toString())).putString("event_id", eventId.getText().toString().trim()).putString("event_token", token.getText().toString().trim()).putString("event_name", eventId.getText().toString().trim()).apply();
             fetchEventBundleThen(() -> runOnUiThread(this::showRegistrationScreen));
-        });
+        }, true);
+    }
+
+    private void migrateDefaultServer() {
+        String saved = prefs.getString("server_url", "");
+        if (saved.isEmpty() || "http://127.0.0.1:8080".equals(saved) || "http://localhost:8080".equals(saved)) {
+            prefs.edit().putString("server_url", DEFAULT_SERVER_URL).apply();
+        }
     }
     private void showRegistrationScreen() {
         base("Регистрация участника");
+        statusHeader("✓", prefs.getString("event_name", "Событие подключено"), "Найдите себя по стартовому номеру", "#2563EB");
         LinearLayout eventCard = card();
-        eventCard.addView(text(prefs.getString("event_name", prefs.getString("event_id", "Соревнование")), 20, true));
-        eventCard.addView(text("Введите нагрудный номер, если участник уже зарегистрирован заранее.", 14, false));
+        eventCard.addView(text("Найдите себя", 18, true));
         EditText bib = input("Введите нагрудный номер");
         bib.setInputType(InputType.TYPE_CLASS_NUMBER);
         eventCard.addView(bib);
-        btn("Найти участника", v -> findByBib(bib.getText().toString().trim()));
-        btn("Саморегистрация без номера", v -> showSelfRegistrationScreen(), false);
+        cardButton(eventCard, "Продолжить", v -> findByBib(bib.getText().toString().trim()), true);
+        eventCard.addView(text("Нет стартового номера?", 14, true));
+        cardButton(eventCard, "Зарегистрироваться", v -> showSelfRegistrationScreen(), false);
         btn("Сменить соревнование", v -> { clearParticipantOnly(); clearEvent(); showConnectScreen(); }, false);
     }
     private void showSelfRegistrationScreen() {
@@ -331,18 +373,21 @@ public class MainActivity extends Activity implements LocationListener {
     }
     private void showParticipantHome() {
         base("Профиль участника");
+        statusHeader("●", prefs.getString("event_name", "Событие подключено"), "Проверьте данные и начинайте дистанцию", "#2563EB");
         LinearLayout head = card();
         head.addView(text(prefs.getString("event_name", ""), 20, true));
         head.addView(text("№ " + prefs.getInt("bib_number", 0) + "\n" + prefs.getString("full_name", ""), 18, false));
         head.addView(text("Дистанция: " + prefs.getString("course_id", ""), 15, false));
+        String choiceRule = choiceCourseRuleText();
+        if (!choiceRule.isEmpty()) head.addView(text(choiceRule, 15, true));
         head.addView(text(serverTimeStatusText(), 14, false));
         String startMode = prefs.getString("start_mode", "SELF_START");
         if ("PROTOCOL_START".equals(startMode)) {
             head.addView(text("Старт по протоколу: " + prefs.getString("planned_start_time", "не задан"), 15, true));
-            btn("Перейти к отметке КП", v -> startProtocolCourse());
+            cardButton(head, "Перейти к отметке КП", v -> startProtocolCourse(), true);
         } else {
             head.addView(text("Режим старта: самостарт", 15, false));
-            btn("Стартовать", v -> selfStartCourse());
+            cardButton(head, "Начать дистанцию", v -> selfStartCourse(), true);
         }
         btn("Синхронизировать", v -> syncMarks(), false);
         btn("Журнал отметок", v -> showJournal(), false);
@@ -350,9 +395,12 @@ public class MainActivity extends Activity implements LocationListener {
     }
     private void showMarkScreen() {
         base("Отметка контрольных пунктов");
+        statusHeader("⌖", "Вы на дистанции", "GPS-трек записывается автоматически", "#2563EB");
         LinearLayout statusCard = card();
         statusCard.addView(text(prefs.getString("event_name", ""), 19, true));
         statusCard.addView(text("№ " + prefs.getInt("bib_number", 0) + " — " + prefs.getString("full_name", ""), 16, false));
+        String choiceRule = choiceCourseRuleText();
+        if (!choiceRule.isEmpty()) statusCard.addView(text(choiceRule, 14, true));
         TextView timer = text(courseTimerText(), 17, true);
         statusCard.addView(timer);
         statusCard.addView(text(serverTimeStatusText(), 13, false));
@@ -360,21 +408,22 @@ public class MainActivity extends Activity implements LocationListener {
         startCourseTimer(timer);
         String last = db.lastMarkSummary();
         if (!last.isEmpty()) statusCard.addView(text("Последняя отметка:\n" + last, 14, false));
-        btn("Сканировать QR КП", v -> startQrScan("CP", "QR КП"));
-        btn("Синхронизировать отметки", v -> syncMarks(), false);
-        btn("Журнал отметок", v -> showJournal(), false);
+        cardButton(statusCard, "Отметить контрольный пункт", v -> startQrScan("CP", "QR КП"), true);
+        cardButton(statusCard, "Синхронизировать сейчас", v -> syncMarks(), false);
+        cardButton(statusCard, "История отметок", v -> showJournal(), false);
         LinearLayout help = card();
         help.addView(text("Подсказка", 18, true));
         help.addView(text("GPS-трек пишется в фоне через уведомление. Экран можно заблокировать, но в настройках Android лучше разрешить приложению работу без ограничения батареи. Для NFC приложите телефон к метке КП, пока открыт экран отметки.", 14, false));
     }
     private void showFinishScreen() {
         base("Финиш");
+        statusHeader("✓", "Дистанция завершена", "Ваш трек сохранён", "#16A34A");
         LinearLayout finish = card();
         finish.addView(text("Дистанция завершена", 20, true));
         finish.addView(text("Время финиша: " + prefs.getString("finish_time", ""), 16, false));
         finish.addView(text("Неотправленных отметок: " + db.unsyncedCount(), 16, false));
-        btn("Синхронизировать", v -> syncMarks());
-        btn("Журнал отметок", v -> showJournal(), false);
+        cardButton(finish, "Синхронизировать", v -> syncMarks(), true);
+        cardButton(finish, "История отметок", v -> showJournal(), false);
         btn("На главный экран", v -> showParticipantHome(), false);
     }
     private void showJournal() {
@@ -425,7 +474,24 @@ public class MainActivity extends Activity implements LocationListener {
     }
     private void findByBib(String bib) { if (bib.isEmpty()) { toast("Введите номер"); return; } String url = apiBase() + "/participants/by-bib/" + bib + "?token=" + enc(prefs.getString("event_token", "")); getJson(url, obj -> runOnUiThread(() -> { try { applyServerTimeFromResponse(obj); if (obj.optBoolean("found")) { saveParticipant(obj.getJSONObject("participant"), obj); toast("Участник найден"); showParticipantHome(); } else { toast("Участник не найден. Заполните саморегистрацию."); showSelfRegistrationScreen(); } } catch (Exception e) { toast(e.getMessage()); } })); }
     private void selfRegister(String last, String first, String middle, String birth, String gender, String group) { if (last.trim().isEmpty() || first.trim().isEmpty()) { toast("Введите фамилию и имя"); return; } try { JSONObject data = new JSONObject(); data.put("event_token", prefs.getString("event_token", "")); data.put("last_name", last.trim()); data.put("first_name", first.trim()); data.put("middle_name", middle.trim()); data.put("birth_date", birth.trim()); data.put("gender", gender.trim()); data.put("group_name", group.trim()); data.put("registration_type", "SELF_REGISTERED"); data.put("device_id", deviceId()); postJson(apiBase() + "/participants/register", data, obj -> runOnUiThread(() -> { try { applyServerTimeFromResponse(obj); saveParticipant(obj.getJSONObject("participant"), obj); toast("Регистрация выполнена. Номер: " + prefs.getInt("bib_number", 0)); showParticipantHome(); } catch (Exception e) { toast(e.getMessage()); } })); } catch (Exception e) { toast(e.getMessage()); } }
-    private void saveParticipant(JSONObject p, JSONObject bundle) throws Exception { String full = (p.optString("last_name") + " " + p.optString("first_name") + " " + p.optString("middle_name")).trim(); String finishCp = bundle.optJSONObject("course") != null ? bundle.optJSONObject("course").optString("finish_cp_id", "") : ""; if (finishCp.isEmpty()) finishCp = prefs.getString("finish_cp_id", "FINISH"); int maxCourse = bundle.optJSONObject("course") != null ? bundle.optJSONObject("course").optInt("max_course_time_sec", prefs.getInt("max_course_time_sec", 7200)) : prefs.getInt("max_course_time_sec", 7200); prefs.edit().putString("participant_id", p.optString("participant_id")).putInt("bib_number", p.optInt("bib_number")).putString("full_name", full).putString("course_id", p.optString("course_id")).putString("planned_start_time", p.optString("planned_start_time")).putString("status", STATUS_REGISTERED).putString("finish_cp_id", finishCp.isEmpty() ? "FINISH" : finishCp).putInt("max_course_time_sec", maxCourse > 0 ? maxCourse : prefs.getInt("max_course_time_sec", 7200)).apply(); }
+    private String choiceCourseRuleText() {
+        if (!"CHOICE".equals(prefs.getString("course_type", "ORDERED"))) return "";
+        String task = "ALL_CONTROLS".equals(prefs.getString("choice_mode", "TARGET_COUNT"))
+                ? "Соберите все КП в любом порядке"
+                : "Соберите " + prefs.getInt("target_control_count", 0) + " КП в любом порядке за наименьшее время";
+        int penalty = prefs.getInt("late_penalty_per_started_minute", 0);
+        return task + ". Баллы за КП учитываются сервером" + (penalty > 0 ? "; опоздание: −" + penalty + " за каждую начатую минуту" : "") + ".";
+    }
+    private void saveParticipant(JSONObject p, JSONObject bundle) throws Exception {
+        String full = (p.optString("last_name") + " " + p.optString("first_name") + " " + p.optString("middle_name")).trim();
+        JSONObject course = bundle.optJSONObject("course");
+        String finishCp = course != null ? course.optString("finish_cp_id", "") : "";
+        if (finishCp.isEmpty()) finishCp = prefs.getString("finish_cp_id", "FINISH");
+        int maxCourse = course != null ? course.optInt("max_course_time_sec", prefs.getInt("max_course_time_sec", 7200)) : prefs.getInt("max_course_time_sec", 7200);
+        SharedPreferences.Editor edit = prefs.edit().putString("participant_id", p.optString("participant_id")).putInt("bib_number", p.optInt("bib_number")).putString("full_name", full).putString("course_id", p.optString("course_id")).putString("planned_start_time", p.optString("planned_start_time")).putString("status", STATUS_REGISTERED).putString("finish_cp_id", finishCp.isEmpty() ? "FINISH" : finishCp).putInt("max_course_time_sec", maxCourse > 0 ? maxCourse : prefs.getInt("max_course_time_sec", 7200));
+        if (course != null) edit.putString("course_type", course.optString("course_type", "ORDERED")).putString("choice_mode", course.optString("choice_mode", "TARGET_COUNT")).putInt("target_control_count", course.optInt("target_control_count", 0)).putInt("late_penalty_per_started_minute", course.optInt("late_penalty_per_started_minute", 0));
+        edit.apply();
+    }
     private void fetchEventBundleThen(Runnable ok) { String url = apiBase() + "?token=" + enc(prefs.getString("event_token", "")); getJson(url, obj -> runOnUiThread(() -> { try { applyServerTimeFromResponse(obj); JSONObject e = obj.getJSONObject("event"); prefs.edit().putString("event_name", e.optString("event_name")).putString("start_mode", e.optString("start_mode", "SELF_START")).putString("finish_cp_id", e.optString("finish_cp_id", "FINISH")).putInt("max_course_time_sec", e.optInt("max_course_time_sec", 7200)).putString("after_timeout_behavior", e.optString("after_timeout_behavior", "ACCEPT_WITH_LATE_FLAG")).apply(); ok.run(); } catch (Exception ex) { toast(ex.getMessage()); } })); }
     private void handleNfcIntent(Intent intent) { String action = intent.getAction(); if (action == null || !action.startsWith("android.nfc")) return; String payload = readNfcPayload(intent); if (payload == null || payload.trim().isEmpty()) { toast("NFC метка не прочитана"); return; } handleCpPayload(payload, "NFC"); }
     private String readNfcPayload(Intent intent) { try { android.os.Parcelable[] raw = intent.getParcelableArrayExtra(NfcAdapter.EXTRA_NDEF_MESSAGES); if (raw != null && raw.length > 0) { NdefMessage msg = (NdefMessage) raw[0]; for (NdefRecord rec : msg.getRecords()) { byte[] data = rec.getPayload(); if (data == null || data.length == 0) continue; String s = new String(data, StandardCharsets.UTF_8); if (s.startsWith("{")) return s; if (data.length > 3) { String t = new String(data, 3, data.length - 3, StandardCharsets.UTF_8); if (t.startsWith("{")) return t; } } } Tag tag = intent.getParcelableExtra(NfcAdapter.EXTRA_TAG); if (tag != null) { Ndef ndef = Ndef.get(tag); if (ndef != null) { ndef.connect(); NdefMessage msg = ndef.getNdefMessage(); ndef.close(); if (msg != null) for (NdefRecord rec : msg.getRecords()) { String s = new String(rec.getPayload(), StandardCharsets.UTF_8); if (s.startsWith("{")) return s; } } } } catch (Exception ignored) {} return null; }

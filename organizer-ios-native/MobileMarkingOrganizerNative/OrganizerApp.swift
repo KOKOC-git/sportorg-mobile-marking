@@ -153,11 +153,19 @@ struct OrganizerCourse: Codable, Identifiable, Hashable {
     let sessionTime: String?
     let finishCpId: String?
     let maxCourseTimeSec: Int?
+    let courseType: String?
+    let choiceMode: String?
+    let targetControlCount: Int?
+    let defaultControlScore: Int?
+    let latePenaltyPerStartedMinute: Int?
     var id: String { courseId }
     enum CodingKeys: String, CodingKey {
         case courseId = "course_id"; case courseName = "course_name"
         case sessionDate = "session_date"; case sessionTime = "session_time"
         case finishCpId = "finish_cp_id"; case maxCourseTimeSec = "max_course_time_sec"
+        case courseType = "course_type"; case choiceMode = "choice_mode"
+        case targetControlCount = "target_control_count"; case defaultControlScore = "default_control_score"
+        case latePenaltyPerStartedMinute = "late_penalty_per_started_minute"
     }
 }
 
@@ -167,10 +175,12 @@ struct OrganizerCourseControl: Codable, Identifiable {
     let cpId: String
     let isFinish: Int?
     let cpName: String?
+    let scorePoints: Int?
     var id: String { "\(courseId)-\(cpId)" }
     enum CodingKeys: String, CodingKey {
         case courseId = "course_id"; case sequence; case cpId = "cp_id"
         case isFinish = "is_finish"; case cpName = "cp_name"
+        case scorePoints = "score_points"
     }
 }
 
@@ -336,19 +346,22 @@ struct OrganizerAPI {
         ])
     }
 
-    func saveCourse(token: String, eventId: String, name: String, date: String, time: String, finishCP: String, maxTimeMinutes: String) async throws {
+    func saveCourse(token: String, eventId: String, name: String, date: String, time: String, finishCP: String, maxTimeMinutes: String, courseType: String, choiceMode: String, targetCount: String, defaultScore: String, latePenalty: String) async throws {
         let seconds = String((Int(maxTimeMinutes) ?? 0) * 60)
         let _: CourseResponse = try await request("/api/organizer/mobile/courses/save", method: "POST", body: [
             "organizer_token": token, "event_id": eventId, "course_name": name,
             "session_date": date, "session_time": time, "finish_cp_id": finishCP,
-            "max_course_time_sec": seconds == "0" ? "" : seconds
+            "max_course_time_sec": seconds == "0" ? "" : seconds,
+            "course_type": courseType, "choice_mode": choiceMode,
+            "target_control_count": targetCount, "default_control_score": defaultScore,
+            "late_penalty_per_started_minute": latePenalty
         ])
     }
 
-    func addCourseControl(token: String, eventId: String, courseId: String, cpId: String, isFinish: Bool) async throws {
+    func addCourseControl(token: String, eventId: String, courseId: String, cpId: String, isFinish: Bool, scorePoints: String) async throws {
         let _: CourseControlResponse = try await request("/api/organizer/mobile/courses/control/add", method: "POST", body: [
             "organizer_token": token, "event_id": eventId, "course_id": courseId,
-            "cp_id": cpId, "is_finish": isFinish ? "1" : "0"
+            "cp_id": cpId, "is_finish": isFinish ? "1" : "0", "score_points": scorePoints
         ])
     }
 
@@ -478,18 +491,18 @@ final class OrganizerStore: ObservableObject {
         } catch { errorMessage = error.localizedDescription; isLoading = false; return false }
     }
 
-    func saveCourse(event: OrganizerEvent, name: String, date: String, time: String, finishCP: String, maxTimeMinutes: String) async -> Bool {
+    func saveCourse(event: OrganizerEvent, name: String, date: String, time: String, finishCP: String, maxTimeMinutes: String, courseType: String, choiceMode: String, targetCount: String, defaultScore: String, latePenalty: String) async -> Bool {
         isLoading = true; errorMessage = ""
         do {
-            try await OrganizerAPI(baseURL: serverURL).saveCourse(token: token, eventId: event.eventId, name: name, date: date, time: time, finishCP: finishCP, maxTimeMinutes: maxTimeMinutes)
+            try await OrganizerAPI(baseURL: serverURL).saveCourse(token: token, eventId: event.eventId, name: name, date: date, time: time, finishCP: finishCP, maxTimeMinutes: maxTimeMinutes, courseType: courseType, choiceMode: choiceMode, targetCount: targetCount, defaultScore: defaultScore, latePenalty: latePenalty)
             await loadResults(event: event); isLoading = false; return true
         } catch { errorMessage = error.localizedDescription; isLoading = false; return false }
     }
 
-    func addCourseControl(event: OrganizerEvent, course: OrganizerCourse, cp: OrganizerControlPoint, isFinish: Bool) async -> Bool {
+    func addCourseControl(event: OrganizerEvent, course: OrganizerCourse, cp: OrganizerControlPoint, isFinish: Bool, scorePoints: String) async -> Bool {
         isLoading = true; errorMessage = ""
         do {
-            try await OrganizerAPI(baseURL: serverURL).addCourseControl(token: token, eventId: event.eventId, courseId: course.courseId, cpId: cp.cpId, isFinish: isFinish)
+            try await OrganizerAPI(baseURL: serverURL).addCourseControl(token: token, eventId: event.eventId, courseId: course.courseId, cpId: cp.cpId, isFinish: isFinish, scorePoints: scorePoints)
             await loadResults(event: event); isLoading = false; return true
         } catch { errorMessage = error.localizedDescription; isLoading = false; return false }
     }
@@ -1039,6 +1052,11 @@ struct CreateCourseView: View {
     @State private var time = ""
     @State private var finishCP = ""
     @State private var maxMinutes = "120"
+    @State private var courseType = "ORDERED"
+    @State private var choiceMode = "TARGET_COUNT"
+    @State private var targetCount = ""
+    @State private var defaultScore = "1"
+    @State private var latePenalty = "0"
     var body: some View {
         NavigationStack {
             Form {
@@ -1051,6 +1069,19 @@ struct CreateCourseView: View {
                         Text("Назначить позже").tag("")
                         ForEach(store.controlPoints) { Text("КП \($0.cpId) · \($0.cpName ?? "")").tag($0.cpId) }
                     }
+                    Picker("Тип", selection: $courseType) {
+                        Text("Заданное направление").tag("ORDERED")
+                        Text("По выбору").tag("CHOICE")
+                    }
+                    if courseType == "CHOICE" {
+                        Picker("Задача", selection: $choiceMode) {
+                            Text("Заданное количество КП — на скорость").tag("TARGET_COUNT")
+                            Text("Все КП — за контрольное время").tag("ALL_CONTROLS")
+                        }
+                        if choiceMode == "TARGET_COUNT" { TextField("Сколько КП нужно собрать", text: $targetCount).keyboardType(.numberPad) }
+                        TextField("Баллы за КП по умолчанию", text: $defaultScore).keyboardType(.numberPad)
+                        TextField("Штраф за начатую минуту, баллов", text: $latePenalty).keyboardType(.numberPad)
+                    }
                 }
                 if store.controlPoints.isEmpty { Section { Text("Сначала можно создать дистанцию, затем добавить КП и назначить их в нужном порядке.").font(.footnote).foregroundStyle(.secondary) } }
                 if !store.errorMessage.isEmpty { Section { Text(store.errorMessage).foregroundStyle(.red) } }
@@ -1059,7 +1090,7 @@ struct CreateCourseView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("Создать") { Task {
-                    let ok = await store.saveCourse(event: event, name: name.trimmingCharacters(in: .whitespacesAndNewlines), date: date, time: time, finishCP: finishCP, maxTimeMinutes: maxMinutes)
+                    let ok = await store.saveCourse(event: event, name: name.trimmingCharacters(in: .whitespacesAndNewlines), date: date, time: time, finishCP: finishCP, maxTimeMinutes: maxMinutes, courseType: courseType, choiceMode: choiceMode, targetCount: targetCount, defaultScore: defaultScore, latePenalty: latePenalty)
                     if ok { dismiss() }
                 } }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isLoading) }
             }
@@ -1081,13 +1112,18 @@ struct CourseDetailView: View {
                     LabeledContent("Код", value: course.courseId)
                     if let seconds = course.maxCourseTimeSec { LabeledContent("Контрольное время", value: "\(seconds / 60) мин") }
                     LabeledContent("Финиш", value: course.finishCpId?.isEmpty == false ? course.finishCpId! : "Не назначен")
+                    LabeledContent("Тип", value: course.courseType == "CHOICE" ? "По выбору" : "Заданное направление")
+                    if course.courseType == "CHOICE" {
+                        LabeledContent("Задача", value: course.choiceMode == "ALL_CONTROLS" ? "Собрать все КП" : "Собрать \(course.targetControlCount ?? 0) КП")
+                        LabeledContent("Штраф", value: "\(course.latePenaltyPerStartedMinute ?? 0) балл./мин")
+                    }
                 }
                 Section("Порядок прохождения") {
                     if controls.isEmpty { Text("КП ещё не добавлены").foregroundStyle(.secondary) }
                     ForEach(controls) { control in
                         HStack {
                             Text("\(control.sequence)").font(.caption.bold()).frame(width: 28).padding(6).background(.blue.opacity(0.12), in: Circle())
-                            VStack(alignment: .leading) { Text("КП \(control.cpId)").font(.headline); if let name = store.controlPoints.first(where: { $0.cpId == control.cpId })?.cpName, !name.isEmpty { Text(name).font(.caption).foregroundStyle(.secondary) } }
+                            VStack(alignment: .leading) { Text("КП \(control.cpId)").font(.headline); if let name = store.controlPoints.first(where: { $0.cpId == control.cpId })?.cpName, !name.isEmpty { Text(name).font(.caption).foregroundStyle(.secondary) }; if control.isFinish != 1 { Text("\(control.scorePoints ?? course.defaultControlScore ?? 1) балл.").font(.caption).foregroundStyle(.secondary) } }
                             Spacer(); if control.isFinish == 1 { Image(systemName: "flag.checkered").foregroundStyle(.green) }
                         }
                     }
@@ -1107,6 +1143,7 @@ struct AddCourseControlView: View {
     let course: OrganizerCourse
     @State private var selectedCP = ""
     @State private var isFinish = false
+    @State private var scorePoints = ""
     private var available: [OrganizerControlPoint] { store.controlPoints.filter { cp in !store.courseControls.contains { $0.courseId == course.courseId && $0.cpId == cp.cpId } } }
     var body: some View {
         NavigationStack {
@@ -1117,6 +1154,7 @@ struct AddCourseControlView: View {
                         ForEach(available) { Text("КП \($0.cpId) · \($0.cpName ?? "")").tag($0.cpId) }
                     }
                     Toggle("Завершает дистанцию", isOn: $isFinish)
+                    if !isFinish { TextField("Стоимость КП, баллов (пусто = по умолчанию)", text: $scorePoints).keyboardType(.numberPad) }
                 }
                 if available.isEmpty { Section { Text("Все созданные КП уже входят в эту дистанцию.").foregroundStyle(.secondary) } }
                 if !store.errorMessage.isEmpty { Section { Text(store.errorMessage).foregroundStyle(.red) } }
@@ -1125,7 +1163,7 @@ struct AddCourseControlView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("Добавить") { if let cp = available.first(where: { $0.cpId == selectedCP }) { Task {
-                    let ok = await store.addCourseControl(event: event, course: course, cp: cp, isFinish: isFinish)
+                    let ok = await store.addCourseControl(event: event, course: course, cp: cp, isFinish: isFinish, scorePoints: scorePoints)
                     if ok { dismiss() }
                 } } }.disabled(selectedCP.isEmpty || store.isLoading) }
             }
