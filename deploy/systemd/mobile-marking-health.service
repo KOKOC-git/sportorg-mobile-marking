@@ -1,0 +1,7 @@
+[Unit]
+Description=Mobile Marking backend health check
+After=network.target mobile-marking.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mobile-marking-health-watchdog

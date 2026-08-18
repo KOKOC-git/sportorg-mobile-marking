@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Mobile Marking backend every 30 seconds
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=30
+AccuracySec=5
+Unit=mobile-marking-health.service
+
+[Install]
+WantedBy=timers.target

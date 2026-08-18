@@ -110,6 +110,36 @@ class SecurityTests(unittest.TestCase):
         self.assertTrue(created["ok"])
         self.assertEqual("Authorized", created["event"]["event_name"])
 
+    def test_mobile_organizer_can_correct_actual_start_time(self):
+        with self.running_server() as base_url:
+            status, login = self.post_json(
+                base_url + "/api/organizer/mobile/login",
+                {"email": "admin@example.com", "password": "correct-horse-battery-staple"},
+            )
+            token = login["organizer_token"]
+            status, created = self.post_json(
+                base_url + "/api/organizer/mobile/events/create",
+                {"event_name": "Self start", "start_mode": "SELF_START", "organizer_token": token},
+            )
+            event_id = created["event"]["event_id"]
+            with server.connect() as db:
+                db.execute(
+                    """INSERT INTO participants(
+                        participant_id,event_id,bib_number,last_name,first_name,status,created_at
+                    ) VALUES(?,?,?,?,?,?,?)""",
+                    ("p-start", event_id, 7, "Иванов", "Иван", "REGISTERED", server.utc_now()),
+                )
+            status, corrected = self.post_json(
+                base_url + "/api/organizer/mobile/participant/start-time",
+                {
+                    "organizer_token": token, "event_id": event_id, "participant_id": "p-start",
+                    "start_time": "2026-08-17T10:15:32+07:00",
+                },
+            )
+        self.assertEqual(200, status)
+        self.assertEqual("2026-08-17T10:15:32+07:00", corrected["participant"]["actual_start_time"])
+        self.assertEqual("ON_COURSE", corrected["participant"]["status"])
+
     def test_admin_forms_require_session_csrf_token(self):
         with self.running_server() as base_url:
             opener = urllib.request.build_opener(

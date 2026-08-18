@@ -346,14 +346,19 @@ def svg_data_uri(svg: str) -> str:
 
 
 def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 15000")
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
 def init_db() -> None:
     with connect() as db:
+        # WAL lets readers continue while GPS/mark batches are being written.
+        # This matters during a start when many phones synchronize together.
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("PRAGMA synchronous = NORMAL")
         db.executescript(
             """
             CREATE TABLE IF NOT EXISTS events (
@@ -1163,8 +1168,20 @@ def validate_mark(db: sqlite3.Connection, event: Dict[str, Any], mark: Dict[str,
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "MobileMarking/1.0"
+    def setup(self) -> None:
+        super().setup()
+        self.request.settimeout(30)
+
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), fmt % args))
+
+    def write_body(self, body: bytes) -> bool:
+        try:
+            self.wfile.write(body)
+            return True
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError) as exc:
+            self.log_message("client disconnected before response body: %s", exc)
+            return False
 
     def send_json(self, data: Any, status: int = 200) -> None:
         body = json_dumps(data)
@@ -1173,7 +1190,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
-        self.wfile.write(body)
+        self.write_body(body)
 
     def strip_accidental_visible_css(self, text: str) -> str:
         # Safety net: old builds could accidentally inject mobile CSS as visible text
@@ -1208,7 +1225,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
-        self.wfile.write(body)
+        self.write_body(body)
 
     def send_file(self, file_path: str, content_type: str) -> None:
         with open(file_path, "rb") as f:
@@ -1218,7 +1235,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-cache" if file_path.endswith(".html") else "public, max-age=3600")
         self.end_headers()
-        self.wfile.write(body)
+        self.write_body(body)
 
     def serve_android_apk(self, path: str) -> bool:
         apk_map = {
@@ -1242,7 +1259,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Disposition", f"attachment; filename=\"{download_name}\"")
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
-        self.wfile.write(body)
+        self.write_body(body)
         return True
 
     def serve_participant_pwa(self, path: str) -> bool:
@@ -1458,6 +1475,43 @@ class Handler(BaseHTTPRequestHandler):
         ).fetchone()
         return row_to_dict(updated)
 
+    def organizer_mobile_set_participant_start_time(self, db: sqlite3.Connection, org: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
+        event_id = str(data.get("event_id") or "")
+        participant_id = str(data.get("participant_id") or "")
+        event = get_event(db, event_id)
+        if not event:
+            raise HttpError(404, "EVENT_NOT_FOUND", "Событие не найдено")
+        if not self.event_belongs_to_organizer(event, org):
+            raise HttpError(403, "FORBIDDEN", "Нет доступа к событию")
+        participant = db.execute(
+            "SELECT * FROM participants WHERE event_id=? AND participant_id=?",
+            (event_id, participant_id),
+        ).fetchone()
+        if not participant:
+            raise HttpError(404, "PARTICIPANT_NOT_FOUND", "Участник не найден")
+        parsed_start = parse_iso(str(data.get("start_time") or ""))
+        if not parsed_start:
+            raise HttpError(400, "BAD_START_TIME", "Укажите корректное время старта")
+        start_time = parsed_start.isoformat()
+        db.execute(
+            """
+            UPDATE participants
+            SET actual_start_time=?,
+                status=CASE WHEN COALESCE(status,'') IN ('REGISTERED','PRE_REGISTERED','') THEN 'ON_COURSE' ELSE status END
+            WHERE event_id=? AND participant_id=?
+            """,
+            (start_time, event_id, participant_id),
+        )
+        updated = db.execute(
+            "SELECT * FROM participants WHERE event_id=? AND participant_id=?",
+            (event_id, participant_id),
+        ).fetchone()
+        db.execute(
+            "UPDATE team_entries SET status=? WHERE event_id=? AND participant_id=?",
+            (updated["status"], event_id, participant_id),
+        )
+        return row_to_dict(updated)
+
     def organizer_mobile_save_participant(self, db: sqlite3.Connection, org: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
         event_id = str(data.get("event_id") or "")
         self.organizer_mobile_owned_event(db, org, event_id)
@@ -1595,6 +1649,34 @@ class Handler(BaseHTTPRequestHandler):
             ORDER BY m.received_at DESC LIMIT 500
             """,
             (event_id,),
+        ).fetchall()
+        return rows_to_dicts(rows)
+
+    def organizer_mobile_participant_marks(
+        self, db: sqlite3.Connection, org: Dict[str, Any], event_id: str, participant_id: str
+    ) -> List[Dict[str, Any]]:
+        event = get_event(db, event_id)
+        if not event:
+            raise HttpError(404, "EVENT_NOT_FOUND", "Событие не найдено")
+        if not self.event_belongs_to_organizer(event, org):
+            raise HttpError(403, "FORBIDDEN", "Нет доступа к событию")
+        participant = db.execute(
+            "SELECT 1 FROM participants WHERE event_id=? AND participant_id=?",
+            (event_id, participant_id),
+        ).fetchone()
+        if not participant:
+            raise HttpError(404, "PARTICIPANT_NOT_FOUND", "Участник не найден")
+        rows = db.execute(
+            """
+            SELECT m.mark_id,m.event_id,m.participant_id,m.bib_number,m.cp_id,m.mark_type,m.timestamp_device,
+                   m.device_accuracy_m,m.distance_to_cp_m,m.status,m.flags_json,
+                   p.last_name,p.first_name,p.middle_name,p.group_name,p.course_id
+            FROM marks m JOIN participants p
+              ON p.event_id=m.event_id AND p.participant_id=m.participant_id
+            WHERE m.event_id=? AND m.participant_id=?
+            ORDER BY m.timestamp_device,m.received_at,m.mark_id
+            """,
+            (event_id, participant_id),
         ).fetchall()
         return rows_to_dicts(rows)
 
@@ -2374,6 +2456,12 @@ class Handler(BaseHTTPRequestHandler):
         return query.get("token", [""])[0]
 
     def handle_error(self, exc: Exception) -> None:
+        # The mobile client can leave the cellular network after its request was
+        # committed but before it receives the response. There is nobody left to
+        # send an error to, and a second write only produces another BrokenPipe.
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+            self.log_message("client disconnected before response: %s", exc)
+            return
         path, _query = self.parsed()
         if path.startswith("/admin"):
             msg = exc.message if isinstance(exc, HttpError) else str(exc)
@@ -2500,6 +2588,14 @@ class Handler(BaseHTTPRequestHandler):
                     event_id = query.get("event_id", [""])[0]
                     org = self.require_mobile_organizer(db, token)
                     self.send_json({"ok": True, "marks": self.organizer_mobile_issue_marks(db, org, event_id)})
+                    return
+                if path == "/api/organizer/mobile/participant/marks":
+                    token = query.get("token", [""])[0]
+                    event_id = query.get("event_id", [""])[0]
+                    participant_id = query.get("participant_id", [""])[0]
+                    org = self.require_mobile_organizer(db, token)
+                    marks = self.organizer_mobile_participant_marks(db, org, event_id, participant_id)
+                    self.send_json({"ok": True, "marks": marks})
                     return
                 if path == "/logout":
                     if not self.current_organizer(db):
@@ -2797,6 +2893,13 @@ class Handler(BaseHTTPRequestHandler):
                     token = str(data.get("organizer_token") or self.token(query, data) or "")
                     org = self.require_mobile_organizer(db, token)
                     updated = self.organizer_mobile_set_participant_status(db, org, data)
+                    self.send_json({"ok": True, "participant": updated})
+                    return
+
+                if path == "/api/organizer/mobile/participant/start-time":
+                    token = str(data.get("organizer_token") or self.token(query, data) or "")
+                    org = self.require_mobile_organizer(db, token)
+                    updated = self.organizer_mobile_set_participant_start_time(db, org, data)
                     self.send_json({"ok": True, "participant": updated})
                     return
 
@@ -3650,7 +3753,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
-        self.wfile.write(body)
+        self.write_body(body)
 
     def parse_resultlist_xml(self, xml_text: str) -> List[Dict[str, Any]]:
         raw = str(xml_text or "").strip()
@@ -5106,7 +5209,7 @@ window.addEventListener('online',()=>syncQueue(false));
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
-        self.wfile.write(body)
+        self.write_body(body)
 
     def import_event_backup(self, db: sqlite3.Connection, event_id: str, backup_text: str, mode: str = "replace") -> Dict[str, Any]:
         raw = str(backup_text or "").strip()
@@ -6642,6 +6745,32 @@ document.querySelectorAll('textarea[readonly]').forEach(t=>{t.title='Нажми�
         return f"""<!doctype html><html><head><meta charset='utf-8'><title>Ошибка</title></head><body style='font-family:Arial;padding:30px'><h1>Ошибка</h1><p>{esc(message)}</p><p><a href='/admin'>Вернуться в панель</a></p></body></html>"""
 
 
+class StableThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 128
+
+    def __init__(self, server_address: Tuple[str, int], request_handler_class: Any):
+        max_workers = max(4, min(128, to_int(os.environ.get("MOBILE_MARKING_MAX_WORKERS"), 32)))
+        self._worker_slots = threading.BoundedSemaphore(max_workers)
+        self.max_workers = max_workers
+        super().__init__(server_address, request_handler_class)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        self._worker_slots.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._worker_slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._worker_slots.release()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="0.0.0.0")
@@ -6649,7 +6778,7 @@ def main() -> None:
     parser.add_argument("--open", action="store_true", help="Открыть панель секретариата в браузере")
     args = parser.parse_args()
     init_db()
-    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    httpd = StableThreadingHTTPServer((args.host, args.port), Handler)
     local_url = f"http://127.0.0.1:{args.port}/admin"
     lan_url = f"http://{get_lan_ip()}:{args.port}/admin"
     print(f"Мобильная отметка server")

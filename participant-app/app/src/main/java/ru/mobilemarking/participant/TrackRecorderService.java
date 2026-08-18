@@ -35,6 +35,7 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class TrackRecorderService extends Service implements LocationListener {
     public static final String ACTION_START = "ru.mobilemarking.participant.TRACK_START";
@@ -43,7 +44,8 @@ public class TrackRecorderService extends Service implements LocationListener {
     private static final String CHANNEL_ID = "track_recording";
     private static final int NOTIFICATION_ID = 2401;
     private static final long TRACK_MIN_INTERVAL_MS = 3000L;
-    private static final long SYNC_MIN_INTERVAL_MS = 10000L;
+    private static final long SYNC_MIN_INTERVAL_MS = 30000L;
+    private static final int SYNC_BATCH_SIZE = 100;
     private static final String STATUS_ON_COURSE = "ON_COURSE";
     private static final String STATUS_TIME_EXCEEDED = "TIME_EXCEEDED";
 
@@ -53,6 +55,7 @@ public class TrackRecorderService extends Service implements LocationListener {
     private PowerManager.WakeLock wakeLock;
     private long lastTrackSavedElapsedMs = 0L;
     private long lastSyncElapsedMs = 0L;
+    private final AtomicBoolean syncInProgress = new AtomicBoolean(false);
 
     @Override public void onCreate() {
         super.onCreate();
@@ -164,9 +167,10 @@ public class TrackRecorderService extends Service implements LocationListener {
     }
 
     private void syncTracksAsync() {
+        if (!syncInProgress.compareAndSet(false, true)) return;
         new Thread(() -> {
             try {
-                JSONArray arr = db.unsyncedTracks();
+                JSONArray arr = db.unsyncedTracks(SYNC_BATCH_SIZE);
                 if (arr.length() == 0) return;
                 String token = prefs.getString("event_token", "");
                 String base = apiBase();
@@ -179,7 +183,10 @@ public class TrackRecorderService extends Service implements LocationListener {
                     applyServerTimeFromResponse(response);
                     db.markTracksSynced(arr);
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            } finally {
+                syncInProgress.set(false);
+            }
         }).start();
     }
 
@@ -197,10 +204,16 @@ public class TrackRecorderService extends Service implements LocationListener {
                 os.write(body.getBytes(StandardCharsets.UTF_8));
             }
         }
-        InputStream is = c.getResponseCode() >= 400 ? c.getErrorStream() : c.getInputStream();
-        if (is == null) return "{}";
-        byte[] bytes = is.readAllBytes();
-        return new String(bytes, StandardCharsets.UTF_8);
+        try {
+            InputStream is = c.getResponseCode() >= 400 ? c.getErrorStream() : c.getInputStream();
+            if (is == null) return "{}";
+            try (InputStream responseStream = is) {
+                byte[] bytes = responseStream.readAllBytes();
+                return new String(bytes, StandardCharsets.UTF_8);
+            }
+        } finally {
+            c.disconnect();
+        }
     }
 
     private String apiBase() {
@@ -321,9 +334,12 @@ public class TrackRecorderService extends Service implements LocationListener {
             d.insertWithOnConflict("track_points", null, v, SQLiteDatabase.CONFLICT_IGNORE);
         }
 
-        JSONArray unsyncedTracks() {
+        JSONArray unsyncedTracks(int limit) {
             JSONArray arr = new JSONArray();
-            Cursor c = getReadableDatabase().rawQuery("SELECT raw_json FROM track_points WHERE sync_status!='SYNCED' ORDER BY timestamp_device", null);
+            Cursor c = getReadableDatabase().rawQuery(
+                    "SELECT raw_json FROM track_points WHERE sync_status!='SYNCED' ORDER BY timestamp_device LIMIT ?",
+                    new String[]{String.valueOf(limit)}
+            );
             try {
                 while (c.moveToNext()) arr.put(new JSONObject(c.getString(0)));
             } catch (Exception ignored) {

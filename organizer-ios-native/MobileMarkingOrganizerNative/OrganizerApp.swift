@@ -2,6 +2,8 @@ import SwiftUI
 import MapKit
 import CoreLocation
 import UniformTypeIdentifiers
+import CoreImage.CIFilterBuiltins
+import UIKit
 
 struct Organizer: Codable {
     let organizerId: String
@@ -58,8 +60,18 @@ struct LiveParticipant: Codable, Identifiable {
 
     var id: String { participantId }
     var name: String { [lastName, firstName].compactMap { $0 }.joined(separator: " ") }
-    var started: Bool { actualStartTime != nil || firstMarkTime != nil }
-    var finished: Bool { finishTime != nil }
+    var normalizedPlannedStartTime: String? { plannedStartTime?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
+    var normalizedActualStartTime: String? { actualStartTime?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
+    var normalizedFirstMarkTime: String? { firstMarkTime?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
+    var effectiveStartTime: String? { normalizedActualStartTime ?? normalizedFirstMarkTime ?? normalizedPlannedStartTime }
+    var startTimeSource: String {
+        if normalizedActualStartTime != nil { return "Фактический старт" }
+        if normalizedFirstMarkTime != nil { return "Самостарт по первой отметке" }
+        if normalizedPlannedStartTime != nil { return "Плановое время" }
+        return "Время не зафиксировано"
+    }
+    var started: Bool { normalizedActualStartTime != nil || normalizedFirstMarkTime != nil }
+    var finished: Bool { finishTime?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }
 
     enum CodingKeys: String, CodingKey {
         case participantId = "participant_id"
@@ -78,6 +90,10 @@ struct LiveParticipant: Codable, Identifiable {
         case marksCount = "marks_count"
         case trackPointsCount = "track_points_count"
     }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
 struct OrganizerMark: Codable, Identifiable {
@@ -223,6 +239,28 @@ struct GroupCourseResponse: Codable { let setting: OrganizerGroupCourseSetting; 
 struct StartProtocolResponse: Codable { let updated: Int; let firstStart: String; let lastStart: String; enum CodingKeys: String, CodingKey { case updated; case firstStart = "first_start"; case lastStart = "last_start" } }
 struct APIErrorResponse: Codable { let message: String? }
 
+struct PendingControlPlacement: Codable, Identifiable {
+    let id: String
+    let eventId: String
+    let cpId: String
+    let lat: Double
+    let lon: Double
+    let accuracyM: Double
+    let deviceName: String
+    let createdAt: Date
+}
+
+struct PendingOrganizerAction: Codable, Identifiable {
+    let id: String
+    let kind: String
+    let eventId: String
+    let participantId: String?
+    let markId: String?
+    let status: String?
+    let startTime: Date?
+    let createdAt: Date
+}
+
 enum OrganizerAPIError: LocalizedError {
     case invalidServer, server(String), invalidResponse
     var errorDescription: String? {
@@ -239,22 +277,40 @@ struct OrganizerAPI {
 
     private var normalizedBaseURL: String { baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
 
-    private func request<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> T {
+    private func request<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil, retryable: Bool? = nil) async throws -> T {
         guard let url = URL(string: normalizedBaseURL + path) else { throw OrganizerAPIError.invalidServer }
         var request = URLRequest(url: url)
         request.httpMethod = method
-        request.timeoutInterval = 15
+        request.timeoutInterval = 20
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw OrganizerAPIError.invalidResponse }
-        guard (200..<300).contains(http.statusCode) else {
-            let message = (try? JSONDecoder().decode(APIErrorResponse.self, from: data).message) ?? "Ошибка сервера: \(http.statusCode)"
-            throw OrganizerAPIError.server(message)
+        let canRetry = retryable ?? (method == "GET")
+        let delays: [UInt64] = canRetry ? [0, 1, 3, 10] : [0]
+        var lastError: Error = OrganizerAPIError.invalidResponse
+        for (attempt, delay) in delays.enumerated() {
+            if delay > 0 { try await Task.sleep(nanoseconds: delay * 1_000_000_000) }
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let http = response as? HTTPURLResponse else { throw OrganizerAPIError.invalidResponse }
+                if [502, 503, 504].contains(http.statusCode), attempt < delays.count - 1 {
+                    lastError = OrganizerAPIError.server("Сервер временно недоступен")
+                    continue
+                }
+                guard (200..<300).contains(http.statusCode) else {
+                    let message = (try? JSONDecoder().decode(APIErrorResponse.self, from: data).message) ?? "Ошибка сервера: \(http.statusCode)"
+                    throw OrganizerAPIError.server(message)
+                }
+                return try JSONDecoder().decode(T.self, from: data)
+            } catch let error as URLError where canRetry && attempt < delays.count - 1 {
+                lastError = error
+                continue
+            } catch {
+                throw error
+            }
         }
-        return try JSONDecoder().decode(T.self, from: data)
+        throw lastError
     }
 
     func login(email: String, password: String) async throws -> LoginResponse {
@@ -295,7 +351,17 @@ struct OrganizerAPI {
     func setParticipantStatus(token: String, eventId: String, participantId: String, status: String) async throws -> LiveParticipant {
         let response: StatusResponse = try await request("/api/organizer/mobile/participant/status", method: "POST", body: [
             "organizer_token": token, "event_id": eventId, "participant_id": participantId, "status": status
-        ])
+        ], retryable: true)
+        return response.participant
+    }
+
+    func setParticipantStartTime(token: String, eventId: String, participantId: String, startTime: Date) async throws -> LiveParticipant {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds, .withColonSeparatorInTimeZone]
+        let response: StatusResponse = try await request("/api/organizer/mobile/participant/start-time", method: "POST", body: [
+            "organizer_token": token, "event_id": eventId, "participant_id": participantId,
+            "start_time": formatter.string(from: startTime)
+        ], retryable: true)
         return response.participant
     }
 
@@ -322,8 +388,18 @@ struct OrganizerAPI {
         return response.marks
     }
 
+    func participantMarks(token: String, eventId: String, participantId: String) async throws -> [OrganizerMark] {
+        let tokenValue = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
+        let eventValue = eventId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? eventId
+        let participantValue = participantId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? participantId
+        let response: IssuesResponse = try await request(
+            "/api/organizer/mobile/participant/marks?token=\(tokenValue)&event_id=\(eventValue)&participant_id=\(participantValue)"
+        )
+        return response.marks
+    }
+
     func acceptMark(token: String, eventId: String, markId: String) async throws {
-        let _: MarkResponse = try await request("/api/organizer/mobile/marks/accept", method: "POST", body: ["organizer_token": token, "event_id": eventId, "mark_id": markId])
+        let _: MarkResponse = try await request("/api/organizer/mobile/marks/accept", method: "POST", body: ["organizer_token": token, "event_id": eventId, "mark_id": markId], retryable: true)
     }
 
     func gps(event: OrganizerEvent) async throws -> [GPSParticipant] {
@@ -379,11 +455,20 @@ struct OrganizerAPI {
     }
 
     func placeControl(token: String, event: OrganizerEvent, cp: OrganizerControlPoint, location: CLLocation) async throws {
+        try await placeControl(token: token, placement: PendingControlPlacement(
+            id: UUID().uuidString, eventId: event.eventId, cpId: cp.cpId,
+            lat: location.coordinate.latitude, lon: location.coordinate.longitude,
+            accuracyM: location.horizontalAccuracy, deviceName: UIDevice.current.name, createdAt: Date()
+        ))
+    }
+
+    func placeControl(token: String, placement: PendingControlPlacement) async throws {
         let _: ControlPointResponse = try await request("/api/organizer/mobile/control-points/place", method: "POST", body: [
-            "organizer_token": token, "event_id": event.eventId, "cp_id": cp.cpId,
-            "lat": String(location.coordinate.latitude), "lon": String(location.coordinate.longitude),
-            "accuracy_m": String(location.horizontalAccuracy), "device_name": UIDevice.current.name
-        ])
+            "organizer_token": token, "event_id": placement.eventId, "cp_id": placement.cpId,
+            "lat": String(placement.lat), "lon": String(placement.lon),
+            "accuracy_m": String(placement.accuracyM), "device_name": placement.deviceName,
+            "request_id": placement.id
+        ], retryable: true)
     }
 }
 
@@ -409,6 +494,22 @@ final class OrganizerStore: ObservableObject {
     @Published var groupCourseSettings: [OrganizerGroupCourseSetting] = []
     @Published var isLoading = false
     @Published var errorMessage = ""
+    @Published private(set) var isServerReachable: Bool?
+    @Published private(set) var lastSuccessfulSync: Date?
+    @Published private(set) var pendingPlacementCount = 0
+    @Published private(set) var placementStatusMessage = ""
+    @Published private(set) var pendingActionCount = 0
+    @Published private(set) var actionQueueStatusMessage = ""
+
+    private let placementQueueKey = "organizer.pendingControlPlacements"
+    private let actionQueueKey = "organizer.pendingActions"
+    private var isSyncingPlacements = false
+    private var isSyncingActions = false
+
+    init() {
+        pendingPlacementCount = loadPendingPlacements().count
+        pendingActionCount = loadPendingActions().count
+    }
 
     var isLoggedIn: Bool { !token.isEmpty }
 
@@ -427,8 +528,8 @@ final class OrganizerStore: ObservableObject {
     func refreshEvents() async {
         guard isLoggedIn else { return }
         isLoading = true; errorMessage = ""
-        do { events = try await OrganizerAPI(baseURL: serverURL).events(token: token) }
-        catch { errorMessage = error.localizedDescription }
+        do { events = try await OrganizerAPI(baseURL: serverURL).events(token: token); markServerReachable() }
+        catch { markServerUnavailable(); errorMessage = error.localizedDescription }
         isLoading = false
     }
 
@@ -459,28 +560,72 @@ final class OrganizerStore: ObservableObject {
             gpsParticipants = try await api.gps(event: event)
             let bundle = try await api.eventBundle(event: event)
             controlPoints = bundle.controlPoints; courses = bundle.courses; courseControls = bundle.courseControls; groupCourseSettings = bundle.groupCourseSettings
+            markServerReachable()
         }
-        catch { errorMessage = error.localizedDescription }
+        catch { markServerUnavailable(); errorMessage = error.localizedDescription }
     }
 
+    private func markServerReachable() { isServerReachable = true; lastSuccessfulSync = Date() }
+    private func markServerUnavailable() { isServerReachable = false }
+
     func acceptMark(_ mark: OrganizerMark, event: OrganizerEvent) async -> Bool {
-        isLoading = true; errorMessage = ""
-        do {
-            try await OrganizerAPI(baseURL: serverURL).acceptMark(token: token, eventId: event.eventId, markId: mark.markId)
-            await loadResults(event: event)
-            isLoading = false
-            return true
-        } catch {
-            errorMessage = error.localizedDescription; isLoading = false; return false
-        }
+        enqueueAction(PendingOrganizerAction(
+            id: UUID().uuidString, kind: "ACCEPT_MARK", eventId: event.eventId,
+            participantId: mark.participantId, markId: mark.markId, status: nil, startTime: nil, createdAt: Date()
+        ))
+        actionQueueStatusMessage = "Решение сохранено на iPhone"
+        Task { await syncPendingActions() }
+        return true
     }
 
     func placeControl(_ cp: OrganizerControlPoint, event: OrganizerEvent, location: CLLocation) async -> Bool {
-        isLoading = true; errorMessage = ""
-        do {
-            try await OrganizerAPI(baseURL: serverURL).placeControl(token: token, event: event, cp: cp, location: location)
-            await loadResults(event: event); isLoading = false; return true
-        } catch { errorMessage = error.localizedDescription; isLoading = false; return false }
+        let placement = PendingControlPlacement(
+            id: UUID().uuidString, eventId: event.eventId, cpId: cp.cpId,
+            lat: location.coordinate.latitude, lon: location.coordinate.longitude,
+            accuracyM: location.horizontalAccuracy, deviceName: UIDevice.current.name, createdAt: Date()
+        )
+        var queue = loadPendingPlacements()
+        queue.removeAll { $0.eventId == placement.eventId && $0.cpId == placement.cpId }
+        queue.append(placement)
+        savePendingPlacements(queue)
+        placementStatusMessage = "КП сохранён на iPhone и ожидает отправки"
+        await syncPendingPlacements()
+        if pendingPlacementCount == 0 {
+            placementStatusMessage = "КП доставлен на сервер"
+            await loadResults(event: event)
+            return true
+        }
+        return false
+    }
+
+    func syncPendingPlacements() async {
+        guard isLoggedIn, !isSyncingPlacements else { return }
+        isSyncingPlacements = true
+        defer { isSyncingPlacements = false }
+        var queue = loadPendingPlacements()
+        while let placement = queue.first {
+            do {
+                try await OrganizerAPI(baseURL: serverURL).placeControl(token: token, placement: placement)
+                queue.removeFirst()
+                savePendingPlacements(queue)
+                placementStatusMessage = queue.isEmpty ? "Все постановки КП доставлены" : "Отправляем постановки КП: осталось \(queue.count)"
+            } catch {
+                placementStatusMessage = "Нет связи — \(queue.count) постановок сохранено на iPhone"
+                break
+            }
+        }
+    }
+
+    private func loadPendingPlacements() -> [PendingControlPlacement] {
+        guard let data = UserDefaults.standard.data(forKey: placementQueueKey) else { return [] }
+        return (try? JSONDecoder().decode([PendingControlPlacement].self, from: data)) ?? []
+    }
+
+    private func savePendingPlacements(_ placements: [PendingControlPlacement]) {
+        if let data = try? JSONEncoder().encode(placements) {
+            UserDefaults.standard.set(data, forKey: placementQueueKey)
+        }
+        pendingPlacementCount = placements.count
     }
 
     func saveControlPoint(event: OrganizerEvent, cpId: String, name: String, radius: String, order: String, isFinish: Bool) async -> Bool {
@@ -529,17 +674,73 @@ final class OrganizerStore: ObservableObject {
     }
 
     func setStatus(_ status: String, participant: LiveParticipant, event: OrganizerEvent) async -> Bool {
-        isLoading = true; errorMessage = ""
-        do {
-            _ = try await OrganizerAPI(baseURL: serverURL).setParticipantStatus(token: token, eventId: event.eventId, participantId: participant.participantId, status: status)
-            await loadResults(event: event)
-            isLoading = false
-            return true
-        } catch {
-            errorMessage = error.localizedDescription
-            isLoading = false
-            return false
+        enqueueAction(PendingOrganizerAction(
+            id: UUID().uuidString, kind: "SET_STATUS", eventId: event.eventId,
+            participantId: participant.participantId, markId: nil, status: status, startTime: nil, createdAt: Date()
+        ))
+        actionQueueStatusMessage = "Изменение статуса сохранено на iPhone"
+        Task { await syncPendingActions() }
+        return true
+    }
+
+    func setStartTime(_ startTime: Date, participant: LiveParticipant, event: OrganizerEvent) async -> Bool {
+        var queue = loadPendingActions()
+        queue.removeAll { $0.kind == "SET_START_TIME" && $0.eventId == event.eventId && $0.participantId == participant.participantId }
+        queue.append(PendingOrganizerAction(
+            id: UUID().uuidString, kind: "SET_START_TIME", eventId: event.eventId,
+            participantId: participant.participantId, markId: nil, status: nil, startTime: startTime, createdAt: Date()
+        ))
+        savePendingActions(queue)
+        actionQueueStatusMessage = "Время старта сохранено на iPhone"
+        Task { await syncPendingActions() }
+        return true
+    }
+
+    func syncPendingActions() async {
+        guard isLoggedIn, !isSyncingActions else { return }
+        isSyncingActions = true
+        defer { isSyncingActions = false }
+        var queue = loadPendingActions()
+        while let action = queue.first {
+            do {
+                let api = OrganizerAPI(baseURL: serverURL)
+                switch action.kind {
+                case "SET_STATUS":
+                    guard let participantId = action.participantId, let status = action.status else { throw OrganizerAPIError.invalidResponse }
+                    _ = try await api.setParticipantStatus(token: token, eventId: action.eventId, participantId: participantId, status: status)
+                case "SET_START_TIME":
+                    guard let participantId = action.participantId, let startTime = action.startTime else { throw OrganizerAPIError.invalidResponse }
+                    _ = try await api.setParticipantStartTime(token: token, eventId: action.eventId, participantId: participantId, startTime: startTime)
+                case "ACCEPT_MARK":
+                    guard let markId = action.markId else { throw OrganizerAPIError.invalidResponse }
+                    try await api.acceptMark(token: token, eventId: action.eventId, markId: markId)
+                default:
+                    queue.removeFirst(); savePendingActions(queue); continue
+                }
+                queue.removeFirst()
+                savePendingActions(queue)
+                markServerReachable()
+                actionQueueStatusMessage = queue.isEmpty ? "Все действия доставлены на сервер" : "Отправляем действия: осталось \(queue.count)"
+            } catch {
+                markServerUnavailable()
+                actionQueueStatusMessage = "Нет связи — \(queue.count) действий сохранено на iPhone"
+                break
+            }
         }
+    }
+
+    private func enqueueAction(_ action: PendingOrganizerAction) {
+        var queue = loadPendingActions(); queue.append(action); savePendingActions(queue)
+    }
+
+    private func loadPendingActions() -> [PendingOrganizerAction] {
+        guard let data = UserDefaults.standard.data(forKey: actionQueueKey) else { return [] }
+        return (try? JSONDecoder().decode([PendingOrganizerAction].self, from: data)) ?? []
+    }
+
+    private func savePendingActions(_ actions: [PendingOrganizerAction]) {
+        if let data = try? JSONEncoder().encode(actions) { UserDefaults.standard.set(data, forKey: actionQueueKey) }
+        pendingActionCount = actions.count
     }
 
     func saveParticipant(event: OrganizerEvent, participantId: String, bib: String, lastName: String, firstName: String, middleName: String, group: String, organization: String, courseId: String, birthYear: String, gender: String, chip: String, qualification: String) async -> Bool {
@@ -571,9 +772,20 @@ final class OrganizerStore: ObservableObject {
 
 struct OrganizerRootView: View {
     @EnvironmentObject private var store: OrganizerStore
+    @Environment(\.scenePhase) private var scenePhase
     var body: some View {
         Group { if store.isLoggedIn { EventsView() } else { OrganizerLoginView() } }
             .tint(Color(red: 0.10, green: 0.35, blue: 0.88))
+            .task {
+                while !Task.isCancelled {
+                    await store.syncPendingPlacements()
+                    await store.syncPendingActions()
+                    try? await Task.sleep(nanoseconds: 30_000_000_000)
+                }
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active { Task { await store.syncPendingPlacements(); await store.syncPendingActions() } }
+            }
     }
 }
 
@@ -613,6 +825,7 @@ struct EventsView: View {
     var body: some View {
         NavigationStack {
             List {
+                ConnectionStatusRow()
                 if !store.errorMessage.isEmpty { Text(store.errorMessage).foregroundStyle(.red) }
                 ForEach(filtered) { event in NavigationLink(value: event) { EventRow(event: event) } }
             }
@@ -736,6 +949,7 @@ struct EventOperationsView: View {
     private var filtered: [LiveParticipant] { search.isEmpty ? store.participants : store.participants.filter { ("\($0.bibNumber ?? 0) " + $0.name).localizedCaseInsensitiveContains(search) } }
     var body: some View {
         List {
+            ConnectionStatusRow()
             Section {
                 HStack(spacing: 10) {
                     StatTile(value: waiting, title: "Ожидают", color: .gray)
@@ -771,7 +985,7 @@ struct EventOperationsView: View {
                 }
                 NavigationLink { StartProtocolView(event: event) } label: {
                     Label {
-                        HStack { Text("Стартовый протокол"); Spacer(); Text("\(store.participants.filter { $0.plannedStartTime?.isEmpty == false }.count)").font(.headline) }
+                        HStack { Text("Стартовый протокол"); Spacer(); Text("\(store.participants.filter { $0.effectiveStartTime != nil }.count)").font(.headline) }
                     } icon: { Image(systemName: "clock.badge.checkmark.fill").foregroundStyle(.purple) }
                 }
             }
@@ -813,6 +1027,34 @@ struct EventOperationsView: View {
     }
 }
 
+struct ConnectionStatusRow: View {
+    @EnvironmentObject private var store: OrganizerStore
+    var body: some View {
+        Section {
+            HStack {
+                Label(title, systemImage: icon).foregroundStyle(color)
+                Spacer()
+                if let date = store.lastSuccessfulSync {
+                    Text(date, style: .time).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+            if store.pendingActionCount > 0 || store.pendingPlacementCount > 0 {
+                HStack {
+                    Text("Ожидают отправки: действий \(store.pendingActionCount), постановок КП \(store.pendingPlacementCount)")
+                        .font(.caption).foregroundStyle(.orange)
+                    Spacer()
+                    Button("Повторить") { Task { await store.syncPendingPlacements(); await store.syncPendingActions() } }
+                }
+            }
+        }
+    }
+    private var title: String {
+        switch store.isServerReachable { case true: return "Сервер доступен"; case false: return "Нет связи — данные сохраняются локально"; case nil: return "Проверяем связь…" }
+    }
+    private var icon: String { store.isServerReachable == true ? "checkmark.icloud.fill" : store.isServerReachable == false ? "icloud.slash.fill" : "icloud" }
+    private var color: Color { store.isServerReachable == true ? .green : store.isServerReachable == false ? .orange : .secondary }
+}
+
 struct ControlPointsView: View {
     @EnvironmentObject private var store: OrganizerStore
     let event: OrganizerEvent
@@ -822,6 +1064,18 @@ struct ControlPointsView: View {
 
     var body: some View {
         List {
+            if store.pendingPlacementCount > 0 || !store.placementStatusMessage.isEmpty {
+                Section {
+                    HStack {
+                        Label(store.placementStatusMessage, systemImage: store.pendingPlacementCount == 0 ? "checkmark.icloud.fill" : "icloud.slash.fill")
+                            .foregroundStyle(store.pendingPlacementCount == 0 ? .green : .orange)
+                        Spacer()
+                        if store.pendingPlacementCount > 0 {
+                            Button("Повторить") { Task { await store.syncPendingPlacements() } }
+                        }
+                    }
+                }
+            }
             Section {
                 HStack {
                     VStack(alignment: .leading) { Text("\(store.controlPoints.filter(\.isPlaced).count)").font(.title.bold()).foregroundStyle(.green); Text("поставлено").font(.caption).foregroundStyle(.secondary) }
@@ -978,6 +1232,25 @@ struct StartProtocolView: View {
     @State private var showingConfirmation = false
     @State private var result: StartProtocolResponse?
 
+    private var protocolParticipants: [LiveParticipant] {
+        store.participants
+            .filter { selectedCourse.isEmpty || $0.courseId == selectedCourse }
+            .sorted { left, right in
+                let leftDate = parsedDate(left.effectiveStartTime)
+                let rightDate = parsedDate(right.effectiveStartTime)
+                switch (leftDate, rightDate) {
+                case let (l?, r?):
+                    if l != r { return l < r }
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil): break
+                }
+                return (left.bibNumber ?? Int.max) < (right.bibNumber ?? Int.max)
+            }
+    }
+
+    private var startedCount: Int { protocolParticipants.filter(\.started).count }
+
     private var eligible: [LiveParticipant] {
         let terminal = Set(["DNF", "DSQ", "BLOCKED", "FINISHED"])
         let filtered = store.participants.filter { participant in
@@ -995,7 +1268,40 @@ struct StartProtocolView: View {
 
     var body: some View {
         List {
-            Section("Настройки") {
+            Section {
+                HStack {
+                    Label("Стартовали", systemImage: "figure.run")
+                    Spacer()
+                    Text("\(startedCount) из \(protocolParticipants.count)").bold()
+                }
+                if protocolParticipants.isEmpty {
+                    Text("Участников пока нет").foregroundStyle(.secondary)
+                }
+                ForEach(protocolParticipants) { participant in
+                    NavigationLink { ParticipantDetailView(event: event, participantId: participant.participantId) } label: {
+                        HStack(spacing: 12) {
+                            Text(participant.effectiveStartTime.map(displayTime) ?? "—")
+                                .font(.callout.monospacedDigit()).bold()
+                                .frame(width: 72, alignment: .leading)
+                                .foregroundStyle(participant.started ? .blue : .secondary)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("№\(participant.bibNumber ?? 0) \(participant.name)")
+                                Text([participant.groupName, participant.courseId, participant.startTimeSource]
+                                    .compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if participant.started { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+                        }.padding(.vertical, 3)
+                    }
+                }
+            } header: {
+                Text("Текущий стартовый протокол")
+            } footer: {
+                Text("Фактический ручной старт имеет приоритет. При самостарте используется уже записанное время старта или первой отметки, затем плановое время.")
+            }
+
+            Section("Формирование планового протокола") {
                 DatePicker("Первый старт", selection: $firstStart)
                 Picker("Интервал", selection: $intervalSeconds) {
                     Text("30 секунд").tag(30); Text("1 минута").tag(60); Text("2 минуты").tag(120); Text("3 минуты").tag(180)
@@ -1014,7 +1320,7 @@ struct StartProtocolView: View {
                 HStack { Text("Участников"); Spacer(); Text("\(eligible.count)").bold() }
                 if let last = eligible.indices.last { HStack { Text("Последний старт"); Spacer(); Text(time(firstStart.addingTimeInterval(Double(last * intervalSeconds)))).bold() } }
             } footer: { Text("Уже стартовавшие, дисквалифицированные и заблокированные участники не включаются.") }
-            Section("Предпросмотр") {
+            Section("Предпросмотр нового расписания") {
                 if eligible.isEmpty { Text("Нет участников для формирования протокола").foregroundStyle(.secondary) }
                 ForEach(Array(eligible.prefix(100).enumerated()), id: \.element.id) { index, participant in
                     HStack {
@@ -1034,12 +1340,31 @@ struct StartProtocolView: View {
             Button("Сохранить для \(eligible.count) участников") { Task { result = await store.generateStartProtocol(event: event, participants: eligible, startAt: firstStart, intervalSeconds: intervalSeconds) } }
             Button("Отмена", role: .cancel) { }
         } message: { Text("Текущие плановые времена выбранных участников будут заменены.") }
+        .refreshable { await store.loadResults(event: event) }
+        .task {
+            while !Task.isCancelled {
+                await store.loadResults(event: event)
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+            }
+        }
         .overlay { if store.isLoading { ProgressView().padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14)) } }
     }
 
     private func time(_ date: Date) -> String {
         let formatter = DateFormatter(); formatter.locale = Locale(identifier: "ru_RU"); formatter.dateFormat = "HH:mm:ss"
         return formatter.string(from: date)
+    }
+
+    private func parsedDate(_ value: String?) -> Date? {
+        guard let value else { return nil }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
+    }
+
+    private func displayTime(_ value: String) -> String {
+        guard let date = parsedDate(value) else { return String(value.suffix(8)) }
+        return time(date)
     }
 }
 
@@ -1221,11 +1546,23 @@ struct ControlPointPlacementView: View {
                     if locationService.isUpdating { ProgressView() }
                 }
                 Section {
+                    NavigationLink { ControlPointQRView(cp: cp) } label: {
+                        Label("Показать или отправить QR КП", systemImage: "qrcode")
+                    }
                     Button { showConfirmation = true } label: { Label(cp.isPlaced ? "Обновить постановку КП" : "Поставить КП здесь", systemImage: "mappin.and.ellipse") }
                         .disabled(locationService.location == nil || store.isLoading)
                 } footer: { Text("Координаты будут сразу использоваться для проверки отметок участников.") }
             }
             if !locationService.errorMessage.isEmpty { Section { Text(locationService.errorMessage).foregroundStyle(.red) } }
+            if !store.placementStatusMessage.isEmpty {
+                Section {
+                    Label(store.placementStatusMessage, systemImage: store.pendingPlacementCount == 0 ? "checkmark.icloud.fill" : "icloud.slash.fill")
+                        .foregroundStyle(store.pendingPlacementCount == 0 ? .green : .orange)
+                    if store.pendingPlacementCount > 0 {
+                        Button("Повторить отправку") { Task { await store.syncPendingPlacements() } }
+                    }
+                }
+            }
             if !store.errorMessage.isEmpty { Section { Text(store.errorMessage).foregroundStyle(.red) } }
         }
         .navigationTitle("Постановка КП")
@@ -1236,6 +1573,66 @@ struct ControlPointPlacementView: View {
         .onDisappear { locationService.stop() }
         .overlay { if store.isLoading { ProgressView().padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14)) } }
     }
+}
+
+struct ControlPointQRView: View {
+    let cp: OrganizerControlPoint
+    @State private var showingShare = false
+
+    private var payload: String {
+        let object: [String: Any] = ["type": "cp_mark", "qr_version": 2, "cp_id": cp.cpId]
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return "" }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    private var qrImage: UIImage { QRCodeRenderer.image(for: payload) }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 22) {
+                Text("КП \(cp.cpId)").font(.largeTitle.bold())
+                if let name = cp.cpName, !name.isEmpty { Text(name).foregroundStyle(.secondary) }
+                Image(uiImage: qrImage)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(18)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 22))
+                    .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+                Text("Многоразовый QR физического КП. Судья может отсканировать его при постановке, интернет для показа не нужен.")
+                    .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Button { showingShare = true } label: {
+                    Label("Отправить QR судье", systemImage: "square.and.arrow.up")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+            }.padding(24)
+        }
+        .navigationTitle("QR контрольного пункта")
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showingShare) {
+            ActivityShareView(items: [qrImage, "КП \(cp.cpId)\n\(payload)"])
+        }
+    }
+}
+
+enum QRCodeRenderer {
+    static func image(for text: String) -> UIImage {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 12, y: 12)),
+              let cgImage = CIContext().createCGImage(output, from: output.extent) else { return UIImage() }
+        return UIImage(cgImage: cgImage)
+    }
+}
+
+struct ActivityShareView: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 struct OrganizerGPSMapView: View {
@@ -1370,6 +1767,7 @@ struct ParticipantDetailView: View {
     @State private var pendingStatus = ""
     @State private var showConfirmation = false
     @State private var showingEditor = false
+    @State private var showingStartTimeEditor = false
 
     private var participant: LiveParticipant? { store.participants.first { $0.participantId == participantId } }
 
@@ -1395,8 +1793,14 @@ struct ParticipantDetailView: View {
                         LabeledContent("Плановый старт", value: participant.plannedStartTime ?? "—")
                         LabeledContent("Старт", value: participant.actualStartTime ?? participant.firstMarkTime ?? "—")
                         LabeledContent("Финиш", value: participant.finishTime ?? "—")
+                        NavigationLink { ParticipantMarksView(event: event, participant: participant) } label: {
+                            Label("Журнал отметок", systemImage: "list.bullet.clipboard")
+                        }
                     }
                     Section("Управление") {
+                        Button { showingStartTimeEditor = true } label: {
+                            Label(participant.actualStartTime?.isEmpty == false ? "Изменить время старта" : "Указать время старта", systemImage: "clock.arrow.circlepath")
+                        }
                         if !participant.started {
                             Button { request("ON_COURSE") } label: { Label("Запустить участника", systemImage: "play.fill") }
                         }
@@ -1422,11 +1826,158 @@ struct ParticipantDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { if participant != nil { Button("Изменить") { showingEditor = true } } }
         .sheet(isPresented: $showingEditor) { if let participant { ParticipantEditorView(event: event, participant: participant) } }
+        .sheet(isPresented: $showingStartTimeEditor) {
+            if let participant { ParticipantStartTimeEditorView(event: event, participant: participant) }
+        }
     }
 
     private func request(_ status: String) { pendingStatus = status; showConfirmation = true }
     private func statusTitle(_ status: String) -> String {
         ["ON_COURSE":"Запустить", "REGISTERED":"Вернуть в заявленные", "DNF":"Установить DNF", "DSQ":"Установить DSQ", "BLOCKED":"Заблокировать"][status] ?? status
+    }
+}
+
+struct ParticipantMarksView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    let event: OrganizerEvent
+    let participant: LiveParticipant
+    @State private var marks: [OrganizerMark] = []
+    @State private var isLoading = false
+    @State private var errorMessage = ""
+
+    var body: some View {
+        List {
+            Section {
+                HStack {
+                    Label("Всего отметок", systemImage: "mappin.and.ellipse")
+                    Spacer()
+                    Text("\(marks.count)").font(.title3.bold())
+                }
+            }
+            if marks.isEmpty && !isLoading {
+                Section {
+                    VStack(spacing: 10) {
+                        Image(systemName: "location.slash").font(.largeTitle).foregroundStyle(.secondary)
+                        Text("Отметок пока нет").font(.headline)
+                        Text("Журнал обновится, когда приложение участника передаст отметки на сервер.")
+                            .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    }.frame(maxWidth: .infinity).padding(.vertical, 24)
+                }
+            } else {
+                Section("Хронология") {
+                    ForEach(Array(marks.enumerated()), id: \.element.id) { index, mark in
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack {
+                                Text("\(index + 1)").font(.caption.bold()).frame(width: 28, height: 28).background(.blue.opacity(0.12), in: Circle())
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("КП \(mark.cpId)").font(.headline)
+                                    Text(mark.timestampDevice.map(displayTimestamp) ?? "Время не указано").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Label(statusTitle(mark.status), systemImage: mark.status == "OK" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                    .font(.caption.bold()).foregroundStyle(mark.status == "OK" ? .green : .orange)
+                            }
+                            HStack(spacing: 14) {
+                                Label(mark.markType ?? "—", systemImage: "qrcode.viewfinder")
+                                Label(mark.deviceAccuracyM.map { String(format: "±%.1f м", $0) } ?? "точность —", systemImage: "scope")
+                                Label(mark.distanceToCpM.map { String(format: "%.1f м", $0) } ?? "до КП —", systemImage: "ruler")
+                            }.font(.caption).foregroundStyle(.secondary)
+                            if let flags = mark.flagsJson, flags != "[]", !flags.isEmpty {
+                                Text(flags).font(.caption2.monospaced()).foregroundStyle(.orange)
+                            }
+                        }.padding(.vertical, 5)
+                    }
+                }
+            }
+            if !errorMessage.isEmpty { Section { Label(errorMessage, systemImage: "wifi.exclamationmark").foregroundStyle(.red) } }
+        }
+        .navigationTitle("Отметки №\(participant.bibNumber ?? 0)")
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable { await loadMarks() }
+        .task {
+            while !Task.isCancelled {
+                await loadMarks()
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+            }
+        }
+        .overlay { if isLoading && marks.isEmpty { ProgressView() } }
+    }
+
+    private func loadMarks() async {
+        guard !isLoading else { return }
+        isLoading = true; errorMessage = ""
+        do {
+            marks = try await OrganizerAPI(baseURL: store.serverURL).participantMarks(
+                token: store.token, eventId: event.eventId, participantId: participant.participantId
+            )
+        } catch { errorMessage = error.localizedDescription }
+        isLoading = false
+    }
+
+    private func displayTimestamp(_ value: String) -> String {
+        let fractional = ISO8601DateFormatter(); fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let date = fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value) else { return value }
+        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "ru_RU"); formatter.dateFormat = "dd.MM.yyyy HH:mm:ss"
+        return formatter.string(from: date)
+    }
+
+    private func statusTitle(_ status: String) -> String {
+        status == "OK" ? "Принята" : "Проверить"
+    }
+}
+
+struct ParticipantStartTimeEditorView: View {
+    @EnvironmentObject private var store: OrganizerStore
+    @Environment(\.dismiss) private var dismiss
+    let event: OrganizerEvent
+    let participant: LiveParticipant
+    @State private var startTime: Date
+
+    init(event: OrganizerEvent, participant: LiveParticipant) {
+        self.event = event
+        self.participant = participant
+        let value = participant.actualStartTime ?? participant.plannedStartTime ?? ""
+        _startTime = State(initialValue: ISO8601DateFormatter().date(from: value) ?? Date())
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    DatePicker("Дата и время", selection: $startTime, displayedComponents: [.date, .hourAndMinute])
+                    Picker("Секунды", selection: Binding(
+                        get: { Calendar.current.component(.second, from: startTime) },
+                        set: { second in
+                            if let updated = Calendar.current.date(bySetting: .second, value: second, of: startTime) { startTime = updated }
+                        }
+                    )) {
+                        ForEach(0..<60, id: \.self) { Text(String(format: "%02d", $0)).tag($0) }
+                    }
+                    Button("Поставить текущее время") { startTime = Date() }
+                } header: {
+                    Text("Фактический старт")
+                } footer: {
+                    Text("Это время используется для расчёта результата независимо от режима старта. Можно исправить самостарт или учесть задержку старта.")
+                }
+                Section("Участник") {
+                    LabeledContent("Номер", value: "№\(participant.bibNumber ?? 0)")
+                    LabeledContent("Имя", value: participant.name)
+                    LabeledContent("Было", value: participant.actualStartTime ?? participant.plannedStartTime ?? "Не указано")
+                }
+                if !store.errorMessage.isEmpty { Section { Text(store.errorMessage).foregroundStyle(.red) } }
+            }
+            .navigationTitle("Время старта")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Сохранить") {
+                        Task { if await store.setStartTime(startTime, participant: participant, event: event) { dismiss() } }
+                    }.disabled(store.isLoading)
+                }
+            }
+            .overlay { if store.isLoading { ProgressView().padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)) } }
+        }
     }
 }
 
