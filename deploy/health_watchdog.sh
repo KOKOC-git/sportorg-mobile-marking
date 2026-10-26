@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+PORT="${PORT:-8080}"
 SERVICE="${SERVICE:-mobile-marking}"
-HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8091/api/health}"
+HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:${PORT}/api/health}"
 STATE_FILE="${STATE_FILE:-/run/mobile-marking-health-failures}"
 
 if curl --fail --silent --show-error --max-time 8 "${HEALTH_URL}" >/dev/null; then

@@ -11,7 +11,7 @@
   <link rel="manifest" href="/participant/manifest.webmanifest">
   <link rel="stylesheet" href="/participant/styles.css?v=3">
   <link rel="stylesheet" href="/participant/ux.css">
-  <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+  <script defer src="/participant/jsqr.min.js"></script>
   <script defer src="/participant/app.js"></script>
 </head>
 <body>
@@ -87,6 +87,11 @@
         <p id="home-start" class="muted">Режим старта: —</p>
         <button class="primary hero-action" data-action="start-course">Перейти к старту</button>
       </div>
+      <div class="card" id="home-course-card">
+        <h2>Дистанция и КП</h2>
+        <div id="home-course-details" class="muted small">Загрузка информации о КП...</div>
+        <div id="home-controls-list" class="controls-preview-list"></div>
+      </div>
       <div class="grid2">
         <div class="card status-card"><h2>Данные на телефоне</h2><p id="home-sync-info">—</p><button data-action="sync-all">Отправить на сервер</button></div>
         <div class="card status-card"><h2>Мои отметки</h2><p>Проверьте сохранённые КП и GPS-точки.</p><button data-action="show-journal">Посмотреть журнал</button></div>
@@ -96,30 +101,68 @@
 
     <section class="screen" id="screen-mark">
       <div class="card head-card mark-card">
-        <div class="eyebrow">На дистанции</div>
+        <div class="mark-top-bar">
+          <div class="eyebrow">На дистанции</div>
+          <div class="wakelock-pill" id="wakelock-pill">☀️ Экран не гаснет</div>
+        </div>
         <h1 id="mark-time">00:00:00</h1>
-        <p id="mark-person" class="muted">—</p>
-        <p id="last-mark" class="last-mark">Последняя отметка: —</p>
-        <button class="primary big scan-action" data-action="scan-cp">Отметиться на КП</button>
-        <button data-action="sync-all">Отправить данные</button>
-        <button data-action="show-journal">Журнал отметок</button>
+        <div class="mark-meta-line">
+          <span id="mark-person">—</span>
+          <span id="gps-accuracy-badge" class="badge-pill">GPS: поиск...</span>
+        </div>
+
+        <!-- Target / Progress Block -->
+        <div id="target-cp-box" class="target-cp-box"></div>
+
+        <button class="primary big scan-action" data-action="scan-cp">📷 Отметиться на КП</button>
+
+        <div id="last-mark-box" class="last-mark">
+          <span class="muted small">Последняя отметка: </span>
+          <b id="last-mark-text">—</b>
+        </div>
+
+        <div class="mark-actions-row">
+          <button type="button" class="mini" data-action="sync-all">↻ Синхронизировать</button>
+          <button type="button" class="mini" data-action="show-journal">📋 Журнал отметок</button>
+        </div>
       </div>
+
+      <!-- Course Controls Checklist -->
+      <div class="card" id="mark-checklist-card">
+        <div class="panel-head-flex">
+          <h2 id="checklist-title">Контрольные пункты</h2>
+          <span id="checklist-counter" class="pill-counter">0 / 0</span>
+        </div>
+        <div id="mark-checklist" class="mark-checklist"></div>
+      </div>
+
       <div class="card">
         <h2>Запись маршрута</h2>
         <p id="gps-status">GPS не запущен</p>
         <button data-action="restart-gps">Перезапустить геолокацию</button>
-        <p class="muted small">Не блокируйте экран надолго: браузер может приостановить запись маршрута.</p>
+        <p class="muted small">Геолокация работает автономно. Не блокируйте экран во избежание остановки трека браузером.</p>
       </div>
     </section>
 
     <section class="screen" id="screen-finish">
-      <div class="card head-card">
+      <div class="card head-card finish-card">
         <div class="eyebrow">Финиш</div>
-        <h1>Дистанция завершена</h1>
-        <p id="finish-time">—</p>
-        <p id="finish-sync-info">—</p>
-        <button class="primary" data-action="sync-all">Синхронизировать</button>
-        <button data-action="show-journal">Журнал отметок</button>
+        <h1>Дистанция завершена!</h1>
+        <div class="finish-result-val" id="finish-result-time">00:00</div>
+        <p id="finish-time" class="muted">—</p>
+        <div id="finish-stats-row" class="finish-stats-row"></div>
+        <div class="finish-actions">
+          <a class="button primary big" id="finish-slip-btn" href="#" target="_blank">🧾 Мой чек со сплитами</a>
+          <a class="button" id="finish-results-btn" href="#" target="_blank">📊 Все результаты Live</a>
+        </div>
+        <div class="finish-sync-box">
+          <p id="finish-sync-info">—</p>
+          <button class="primary mini" data-action="sync-all">Отправить данные на сервер</button>
+        </div>
+        <div class="finish-bottom-links">
+          <button data-action="show-journal">Журнал отметок</button>
+          <button class="ghost" data-action="route-back">На главный экран</button>
+        </div>
       </div>
     </section>
 
@@ -140,9 +183,19 @@
     <div class="scanner-panel">
       <video id="scanner-video" playsinline muted></video>
       <canvas id="scanner-canvas"></canvas>
+      <div class="scanner-viewfinder">
+        <div class="scanner-laser"></div>
+        <div class="scanner-corner tl"></div>
+        <div class="scanner-corner tr"></div>
+        <div class="scanner-corner bl"></div>
+        <div class="scanner-corner br"></div>
+      </div>
       <div class="scanner-overlay">
         <div id="scanner-title">Сканирование QR</div>
-        <button data-action="close-scanner">Закрыть</button>
+        <div class="scanner-controls">
+          <button type="button" id="scanner-torch-btn" class="icon-btn" data-action="toggle-torch" style="display:none" title="Включить подсветку / фонарик">🔦</button>
+          <button type="button" data-action="close-scanner">Закрыть</button>
+        </div>
       </div>
     </div>
   </div>

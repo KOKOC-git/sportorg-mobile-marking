@@ -106,6 +106,7 @@ EnvironmentFile=${APP_DIR}/backend/.env
 ExecStart=${APP_DIR}/backend/venv/bin/python ${APP_DIR}/backend/server.py --host 127.0.0.1 --port ${PORT}
 Restart=always
 RestartSec=5
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target

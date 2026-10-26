@@ -346,6 +346,9 @@ def svg_data_uri(svg: str) -> str:
 
 
 def connect() -> sqlite3.Connection:
+    parent_dir = os.path.dirname(os.path.abspath(DB_PATH))
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 15000")
@@ -785,6 +788,26 @@ def fmt_seconds(value: Optional[int]) -> str:
         return "—"
     value = int(value)
     return f"{value // 3600:02d}:{(value % 3600) // 60:02d}:{value % 60:02d}"
+
+
+def fmt_split(value: Optional[int]) -> str:
+    if value is None:
+        return "—"
+    value = int(value)
+    hrs = value // 3600
+    mins = (value % 3600) // 60
+    secs = value % 60
+    if hrs > 0:
+        return f"{hrs:02d}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+def fmt_pace(sec_km: Optional[int]) -> str:
+    if not sec_km or sec_km <= 0 or sec_km > 7200:
+        return "—"
+    mins = sec_km // 60
+    secs = sec_km % 60
+    return f"{mins}:{secs:02d}"
 
 
 def get_event(db: sqlite3.Connection, event_id: str) -> Optional[Dict[str, Any]]:
@@ -1269,6 +1292,7 @@ class Handler(BaseHTTPRequestHandler):
             "/participant/": ("index.html", "text/html; charset=utf-8"),
             "/participant/index.html": ("index.html", "text/html; charset=utf-8"),
             "/participant/app.js": ("app.js", "application/javascript; charset=utf-8"),
+            "/participant/jsqr.min.js": ("jsqr.min.js", "application/javascript; charset=utf-8"),
             "/participant/styles.css": ("styles.css", "text/css; charset=utf-8"),
             "/participant/ux.css": ("ux.css", "text/css; charset=utf-8"),
             "/participant/sw.js": ("sw.js", "application/javascript; charset=utf-8"),
@@ -2465,6 +2489,15 @@ class Handler(BaseHTTPRequestHandler):
         path, _query = self.parsed()
         if path.startswith("/admin"):
             msg = exc.message if isinstance(exc, HttpError) else str(exc)
+            if (
+                self.headers.get("X-Requested-With") == "XMLHttpRequest"
+                or "application/json" in self.headers.get("Accept", "")
+            ):
+                self.send_json(
+                    {"ok": False, "code": exc.code if isinstance(exc, HttpError) else "SERVER_ERROR", "message": msg},
+                    exc.status if isinstance(exc, HttpError) else 500,
+                )
+                return
             self.send_text(self.error_page(msg), 500 if not isinstance(exc, HttpError) else exc.status, "text/html; charset=utf-8")
             return
         if isinstance(exc, HttpError):
@@ -2618,9 +2651,34 @@ class Handler(BaseHTTPRequestHandler):
                     org = self.require_organizer(db)
                     self.admin_page(db, query, org)
                     return
+                if path == "/admin/live":
+                    org = self.require_organizer(db)
+                    event_id = query.get("event_id", [""])[0]
+                    if not event_id:
+                        raise HttpError(400, "EVENT_REQUIRED", "Укажите event_id")
+                    event = get_event(db, event_id)
+                    if not event:
+                        raise HttpError(404, "EVENT_NOT_FOUND", "Соревнование не найдено")
+                    if not self.event_belongs_to_organizer(event, org):
+                        raise HttpError(403, "EVENT_FORBIDDEN", "Доступ запрещен")
+                    self.send_json(self.admin_live_data(db, event_id))
+                    return
                 if path == "/admin/account":
                     org = self.require_organizer(db)
                     self.organizer_account_page(db, query, org)
+                    return
+                if path == "/admin/split-slip":
+                    org = self.require_organizer(db)
+                    event_id = query.get("event_id", [""])[0]
+                    participant_id = query.get("participant_id", [""])[0]
+                    if not event_id or not participant_id:
+                        raise HttpError(400, "PARAMS_REQUIRED", "Укажите event_id и participant_id")
+                    event = get_event(db, event_id)
+                    if not event:
+                        raise HttpError(404, "EVENT_NOT_FOUND", "Соревнование не найдено")
+                    if not self.event_belongs_to_organizer(event, org):
+                        raise HttpError(403, "EVENT_FORBIDDEN", "Доступ запрещен")
+                    self.split_slip_page(db, event_id, participant_id, query, is_public=False)
                     return
                 if path == "/admin/event-backup.json":
                     org = self.require_organizer(db)
@@ -2681,6 +2739,9 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     if len(parts) == 4 and parts[2] == "participant":
                         self.public_participant_page(db, parts[1], parts[3])
+                        return
+                    if len(parts) == 4 and parts[2] == "split-slip":
+                        self.split_slip_page(db, parts[1], parts[3], query, is_public=True)
                         return
                 if path.startswith("/api/public/events/"):
                     parts = path.strip("/").split("/")
@@ -2870,6 +2931,64 @@ class Handler(BaseHTTPRequestHandler):
                     self.require_csrf(db, form)
                     redirect_event = self.handle_admin_action(db, form, org)
                     redirect_tab = form.get("tab") or ""
+
+                is_ajax = (
+                    self.headers.get("X-Requested-With") == "XMLHttpRequest"
+                    or "application/json" in self.headers.get("Accept", "")
+                    or form.get("ajax") == "1"
+                )
+                if is_ajax:
+                    action = form.get("action", "")
+                    msg = "Действие успешно выполнено"
+                    if action == "set_participant_status":
+                        status_val = form.get("status") or ""
+                        msg = f"Статус участника изменён: {status_val}"
+                    elif action == "delete_participant":
+                        msg = "Участник удалён"
+                    elif action == "delete_participants_bulk":
+                        msg = "Выбранные участники удалены"
+                    elif action == "accept_mark":
+                        msg = "Спорная отметка принята как корректная"
+                    elif action == "set_participant_color":
+                        msg = "Цвет трека сохранён"
+                    elif action == "add_participant":
+                        bib = form.get("bib_number") or ""
+                        fio = f"{form.get('last_name','')} {form.get('first_name','')}".strip()
+                        msg = f"Участник №{bib} {fio} добавлен" if bib else "Участник добавлен"
+                    elif action == "add_cp":
+                        msg = f"КП {form.get('cp_id','')} добавлен"
+                    elif action == "delete_cp":
+                        msg = f"КП {form.get('cp_id','')} удалён"
+                    elif action == "add_course":
+                        msg = f"Дистанция {form.get('course_id','')} добавлена"
+                    elif action == "delete_course":
+                        msg = f"Дистанция {form.get('course_id','')} удалена"
+                    elif action == "add_course_control":
+                        msg = f"КП добавлен в дистанцию {form.get('course_id','')}"
+                    elif action == "delete_course_control":
+                        msg = f"КП исключён из дистанции {form.get('course_id','')}"
+                    elif action == "update_event":
+                        msg = "Настройки соревнования сохранены"
+                    elif action == "set_group_course":
+                        msg = f"Для группы {form.get('group_name','')} назначена дистанция"
+                    elif action == "apply_group_courses":
+                        msg = "Дистанции назначены всем участникам по группам"
+                    elif action == "clear_marks":
+                        msg = "Все отметки соревнования очищены"
+                    elif action == "clear_participants":
+                        msg = "Все участники соревнования удалены"
+                    elif action == "create_demo_data":
+                        msg = "Демонстрационные данные созданы"
+
+                    self.send_json({
+                        "ok": True,
+                        "action": action,
+                        "message": msg,
+                        "event_id": redirect_event,
+                        "tab": redirect_tab,
+                    })
+                    return
+
                 if redirect_event:
                     url = f"/admin?event_id={urllib.parse.quote(redirect_event)}"
                     if redirect_tab:
@@ -4715,7 +4834,8 @@ setInterval(()=>refreshData(false),10000);
         result_sec = seconds_between(start_time, str(finish_mark.get("timestamp_device") or "")) if start_time and finish_mark else None
         event_id_q = urllib.parse.quote(event_id)
         avg_speed_text = f"{(avg_speed * 3.6):.1f} км/ч" if avg_speed is not None else "—"
-        html = f"""<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>{name} — трек</title>{self.public_css()}<link rel='stylesheet' href='https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'><script src='https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'></script></head><body>{self.global_nav(event, 'participant')}<main class='page'><section class='hero compact'><div><p><a href='/event/{event_id_q}'>← карточка события</a> · <a href='/public/{event_id_q}'>результаты</a> · <a href='/public/{event_id_q}/map'>GPS-трансляция</a></p><div class='eyebrow'>Карточка участника</div><h1>{name}</h1><p class='muted'>№ {p['bib_number']} • {esc(p.get('course_id') or 'Без дистанции')} • {esc(p.get('organization') or '—')}</p></div><div class='hero-actions'><button class='button' onclick='location.reload()'>Обновить</button></div></section><section class='stats-grid'><article class='stat-card'><div class='stat-label'>Результат</div><div class='stat-value'>{fmt_seconds(result_sec)}</div></article><article class='stat-card'><div class='stat-label'>Точек GPS</div><div class='stat-value'>{len(track)}</div></article><article class='stat-card'><div class='stat-label'>Длина трека</div><div class='stat-value'>{total_distance/1000:.2f} км</div></article><article class='stat-card'><div class='stat-label'>Средняя скорость</div><div class='stat-value'>{avg_speed_text}</div></article></section><section class='split'><div class='panel grow'><div class='panel-head'><h2>Трек и replay</h2><div class='toolbar'><button class='button primary' id='playBtn'>Старт replay</button><input type='range' id='trackSlider' min='0' max='{max(0, len(track)-1)}' value='0'><span id='pointLabel' class='muted'>—</span></div></div><div id='map' class='map map-large'></div></div><aside class='panel side'><div class='panel-head'><h2>Сводка</h2></div><div class='kv'><div>Первая точка</div><div>{esc(track_start or '—')}</div><div>Последняя точка</div><div>{esc(track_finish or '—')}</div><div>Длительность трека</div><div>{fmt_seconds(duration_sec)}</div><div>Отметок КП</div><div>{len(marks)}</div></div></aside></section><section class='panel'><div class='panel-head'><h2>Сплиты по КП</h2></div><div class='table-wrap'><table><thead><tr><th>#</th><th>КП</th><th>Название</th><th>Время</th><th>Этап</th><th>Итого</th><th>Статус</th></tr></thead><tbody>{''.join(split_rows)}</tbody></table></div></section><section class='panel'><div class='panel-head'><h2>Все отметки</h2></div><div class='table-wrap'><table><thead><tr><th>КП</th><th>Время</th><th>Тип</th><th>Статус</th></tr></thead><tbody>{mark_rows}</tbody></table></div></section></main><script>const pts={pts_json}; const map=L.map('map');L.tileLayer('https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',{{maxZoom:19,attribution:'© OpenStreetMap'}}).addTo(map); let marker=null; const slider=document.getElementById('trackSlider'); const pointLabel=document.getElementById('pointLabel'); if(pts.length){{const latlngs=pts.map(p=>[p.lat,p.lon]); L.polyline(latlngs,{{weight:4,color:'#1565c0'}}).addTo(map); L.marker(latlngs[0]).addTo(map).bindPopup('Старт трека'); L.marker(latlngs[latlngs.length-1]).addTo(map).bindPopup('Последняя точка'); marker=L.circleMarker(latlngs[0],{{radius:8,color:'#ef6c00',fillColor:'#ef6c00',fillOpacity:1}}).addTo(map); map.fitBounds(latlngs,{{padding:[30,30]}}); const renderPoint=(idx)=>{{const p=pts[idx]; if(!p) return; marker.setLatLng([p.lat,p.lon]); pointLabel.textContent=(idx+1)+' / '+pts.length+' • '+(p.timestamp_device||'');}}; renderPoint(0); slider.addEventListener('input',()=>renderPoint(Number(slider.value||0))); let playing=false; let timer=null; document.getElementById('playBtn').addEventListener('click',()=>{{playing=!playing; document.getElementById('playBtn').textContent=playing?'Пауза':'Старт replay'; if(playing){{timer=setInterval(()=>{{let v=Number(slider.value||0)+1; if(v>=pts.length){{playing=false; clearInterval(timer); document.getElementById('playBtn').textContent='Старт replay'; return;}} slider.value=String(v); renderPoint(v);}},250);}} else if(timer){{clearInterval(timer);}} }});}} else {{map.setView([56.01,92.85],12); pointLabel.textContent='Нет GPS-точек';}}</script></body></html>"""
+        slip_public_url = f"/public/{event_id_q}/split-slip/{urllib.parse.quote(str(participant_id))}"
+        html = f"""<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>{name} — трек</title>{self.public_css()}<link rel='stylesheet' href='https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'><script src='https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'></script></head><body>{self.global_nav(event, 'participant')}<main class='page'><section class='hero compact'><div><p><a href='/event/{event_id_q}'>← карточка события</a> · <a href='/public/{event_id_q}'>результаты</a> · <a href='/public/{event_id_q}/map'>GPS-трансляция</a> · <a href='{slip_public_url}' target='_blank'>🧾 чек со сплитами</a></p><div class='eyebrow'>Карточка участника</div><h1>{name}</h1><p class='muted'>№ {p['bib_number']} • {esc(p.get('course_id') or 'Без дистанции')} • {esc(p.get('organization') or '—')}</p></div><div class='hero-actions'><a class='button primary' target='_blank' href='{slip_public_url}'>🧾 Чек со сплитами</a><button class='button' onclick='location.reload()'>Обновить</button></div></section><section class='stats-grid'><article class='stat-card'><div class='stat-label'>Результат</div><div class='stat-value'>{fmt_seconds(result_sec)}</div></article><article class='stat-card'><div class='stat-label'>Точек GPS</div><div class='stat-value'>{len(track)}</div></article><article class='stat-card'><div class='stat-label'>Длина трека</div><div class='stat-value'>{total_distance/1000:.2f} км</div></article><article class='stat-card'><div class='stat-label'>Средняя скорость</div><div class='stat-value'>{avg_speed_text}</div></article></section><section class='split'><div class='panel grow'><div class='panel-head'><h2>Трек и replay</h2><div class='toolbar'><button class='button primary' id='playBtn'>Старт replay</button><input type='range' id='trackSlider' min='0' max='{max(0, len(track)-1)}' value='0'><span id='pointLabel' class='muted'>—</span></div></div><div id='map' class='map map-large'></div></div><aside class='panel side'><div class='panel-head'><h2>Сводка</h2></div><div class='kv'><div>Первая точка</div><div>{esc(track_start or '—')}</div><div>Последняя точка</div><div>{esc(track_finish or '—')}</div><div>Длительность трека</div><div>{fmt_seconds(duration_sec)}</div><div>Отметок КП</div><div>{len(marks)}</div></div></aside></section><section class='panel'><div class='panel-head'><h2>Сплиты по КП</h2></div><div class='table-wrap'><table><thead><tr><th>#</th><th>КП</th><th>Название</th><th>Время</th><th>Этап</th><th>Итого</th><th>Статус</th></tr></thead><tbody>{''.join(split_rows)}</tbody></table></div></section><section class='panel'><div class='panel-head'><h2>Все отметки</h2></div><div class='table-wrap'><table><thead><tr><th>КП</th><th>Время</th><th>Тип</th><th>Статус</th></tr></thead><tbody>{mark_rows}</tbody></table></div></section></main><script>const pts={pts_json}; const map=L.map('map');L.tileLayer('https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',{{maxZoom:19,attribution:'© OpenStreetMap'}}).addTo(map); let marker=null; const slider=document.getElementById('trackSlider'); const pointLabel=document.getElementById('pointLabel'); if(pts.length){{const latlngs=pts.map(p=>[p.lat,p.lon]); L.polyline(latlngs,{{weight:4,color:'#1565c0'}}).addTo(map); L.marker(latlngs[0]).addTo(map).bindPopup('Старт трека'); L.marker(latlngs[latlngs.length-1]).addTo(map).bindPopup('Последняя точка'); marker=L.circleMarker(latlngs[0],{{radius:8,color:'#ef6c00',fillColor:'#ef6c00',fillOpacity:1}}).addTo(map); map.fitBounds(latlngs,{{padding:[30,30]}}); const renderPoint=(idx)=>{{const p=pts[idx]; if(!p) return; marker.setLatLng([p.lat,p.lon]); pointLabel.textContent=(idx+1)+' / '+pts.length+' • '+(p.timestamp_device||'');}}; renderPoint(0); slider.addEventListener('input',()=>renderPoint(Number(slider.value||0))); let playing=false; let timer=null; document.getElementById('playBtn').addEventListener('click',()=>{{playing=!playing; document.getElementById('playBtn').textContent=playing?'Пауза':'Старт replay'; if(playing){{timer=setInterval(()=>{{let v=Number(slider.value||0)+1; if(v>=pts.length){{playing=false; clearInterval(timer); document.getElementById('playBtn').textContent='Старт replay'; return;}} slider.value=String(v); renderPoint(v);}},250);}} else if(timer){{clearInterval(timer);}} }});}} else {{map.setView([56.01,92.85],12); pointLabel.textContent='Нет GPS-точек';}}</script></body></html>"""
         self.send_text(html, 200, "text/html; charset=utf-8")
 
     def public_report_page(self, db: sqlite3.Connection, event_id: str) -> None:
@@ -5303,13 +5423,17 @@ window.addEventListener('online',()=>syncQueue(false));
     def readiness_html(self, db: sqlite3.Connection, event_id: str) -> str:
         checks = self.event_readiness_checks(db, event_id)
         ok_count = len([c for c in checks if c["ok"]])
-        out = [f"<details open><summary>Чек-лист готовности события: {ok_count}/{len(checks)}</summary>"]
+        out = [f"<details open class='readiness-details'><summary class='readiness-summary'>Чек-лист готовности события <span class='readiness-badge'>{ok_count}/{len(checks)}</span></summary>"]
         out.append("<div class='readiness-list'>")
         for c in checks:
             cls = "ok" if c["ok"] else "warn"
             icon = "✓" if c["ok"] else "⚠"
-            link = f" <button type='button' class='mini tab-btn' data-tab='{esc(c['tab'])}'>Открыть раздел</button>" if c.get("tab") else ""
-            out.append(f"<div class='ready-line {cls}'><b>{icon} {esc(c['title'])}</b><span>{esc(c['detail'])}</span>{link}</div>")
+            tab = c.get("tab")
+            if tab:
+                title_html = f"<button type='button' class='ready-link-btn tab-btn' data-tab='{esc(tab)}' title='Перейти в раздел «{esc(c['title'])}»'><span class='ready-icon'>{icon}</span><span class='ready-title-text'>{esc(c['title'])}</span><span class='ready-arrow'>→</span></button>"
+            else:
+                title_html = f"<span class='ready-static-title'><span class='ready-icon'>{icon}</span><span class='ready-title-text'>{esc(c['title'])}</span></span>"
+            out.append(f"<div class='ready-line {cls}'>{title_html}<span class='ready-detail'>{esc(c['detail'])}</span></div>")
         out.append("</div></details>")
         return "".join(out)
 
@@ -5886,6 +6010,86 @@ window.addEventListener('online',()=>syncQueue(false));
         row = db.execute("SELECT event_id FROM events ORDER BY created_at DESC LIMIT 1").fetchone()
         return row["event_id"] if row else ""
 
+    def admin_live_data(self, db: sqlite3.Connection, event_id: str) -> Dict[str, Any]:
+        participants = db.execute("SELECT participant_id FROM participants WHERE event_id=?", (event_id,)).fetchall()
+        cps = db.execute("SELECT cp_id FROM control_points WHERE event_id=?", (event_id,)).fetchall()
+        courses = db.execute("SELECT course_id FROM courses WHERE event_id=?", (event_id,)).fetchall()
+        stages = db.execute("SELECT stage_id FROM event_stages WHERE event_id=?", (event_id,)).fetchall()
+        total_marks = db.execute("SELECT COUNT(*) AS c FROM marks WHERE event_id=?", (event_id,)).fetchone()["c"]
+        suspicious_count = db.execute("SELECT COUNT(*) AS c FROM marks WHERE event_id=? AND status!='OK'", (event_id,)).fetchone()["c"]
+        gps_active = db.execute("SELECT COUNT(DISTINCT participant_id) AS c FROM track_points WHERE event_id=?", (event_id,)).fetchone()["c"]
+
+        marks = db.execute(
+            """
+            SELECT m.mark_id, m.bib_number, m.cp_id, m.timestamp_device, m.status, m.mark_type, m.flags_json,
+                   p.last_name, p.first_name, p.group_name
+            FROM marks m LEFT JOIN participants p ON p.participant_id=m.participant_id
+            WHERE m.event_id=? ORDER BY m.received_at DESC LIMIT 50
+            """,
+            (event_id,),
+        ).fetchall()
+
+        live_rows = self.public_results_payload(db, event_id).get("participants", [])
+        waiting_count = len([p for p in live_rows if not p.get("first_mark_time") and not p.get("actual_start_time")])
+        finished_count = len([p for p in live_rows if p.get("finish_time")])
+        course_count = len([p for p in live_rows if (p.get("first_mark_time") or p.get("actual_start_time")) and not p.get("finish_time")])
+
+        latest_marks_list = []
+        for m in marks[:6]:
+            name = " ".join(filter(None, [str(m["last_name"] or ""), str(m["first_name"] or "")])).strip() or "Участник"
+            latest_marks_list.append({
+                "mark_id": m["mark_id"],
+                "bib_number": m["bib_number"],
+                "cp_id": m["cp_id"],
+                "name": name,
+                "timestamp": str(m["timestamp_device"] or ""),
+                "status": m["status"],
+                "ok": m["status"] == "OK",
+            })
+
+        participant_states: Dict[str, Dict[str, Any]] = {}
+        for p in live_rows:
+            pid = p.get("participant_id")
+            if not pid:
+                continue
+            has_finish = bool(p.get("finish_time"))
+            has_start = bool(p.get("first_mark_time") or p.get("actual_start_time"))
+            status_val = str(p.get("status") or "REGISTERED")
+            if has_finish:
+                live_text, live_class = "Финишировал", "finished"
+            elif has_start:
+                live_text, live_class = "На дистанции", "course"
+            elif status_val != "REGISTERED":
+                live_text, live_class = status_val, "warn"
+            else:
+                live_text, live_class = "Ожидает старта", "waiting"
+
+            participant_states[pid] = {
+                "live_status_text": live_text,
+                "live_status_class": live_class,
+                "marks_count": int(p.get("marks_count") or 0),
+                "track_points_count": int(p.get("track_points_count") or 0),
+            }
+
+        return {
+            "ok": True,
+            "server_time": utc_now(),
+            "stats": {
+                "participants": len(participants),
+                "cps": len(cps),
+                "courses": len(courses),
+                "stages": len(stages),
+                "marks": total_marks,
+                "suspicious": suspicious_count,
+                "gps_active": gps_active,
+                "waiting": waiting_count,
+                "course": course_count,
+                "finished": finished_count,
+            },
+            "latest_marks": latest_marks_list,
+            "participant_states": participant_states,
+        }
+
     def admin_page(self, db: sqlite3.Connection, query: Dict[str, List[str]], org: Dict[str, Any]) -> None:
         if org.get("is_admin"):
             events = db.execute("SELECT * FROM events ORDER BY created_at DESC").fetchall()
@@ -5897,9 +6101,9 @@ window.addEventListener('online',()=>syncQueue(false));
         selected = get_event(db, selected_id) if selected_id else None
 
         html_parts: List[str] = [self.admin_header()]
-        html_parts.append("<div class='layout'>")
-        html_parts.append("<aside class='sidebar'>")
-        html_parts.append("<h2>Мои мероприятия</h2>")
+        html_parts.append("<div class='layout' id='adminLayout'>")
+        html_parts.append("<aside class='sidebar' id='adminSidebar'>")
+        html_parts.append("<div class='sidebar-header-row'><h2>Мои мероприятия</h2><button type='button' id='sidebarCloseBtn' class='sidebar-close-btn' title='Свернуть панель (Ctrl+B)'>◀</button></div>")
         html_parts.append("<details class='card compact sidebar-create'><summary>+ Создать мероприятие</summary>")
         html_parts.append("<form method='post' action='/admin/action'>")
         html_parts.append("<input type='hidden' name='action' value='create_event'>")
@@ -5993,37 +6197,55 @@ window.addEventListener('online',()=>syncQueue(false));
         pwa_url = self.join_event_url_for_request(event)
         pwa_path = self.join_event_path(event)
 
+        suspicious_badge = f" <span class='tab-chip warn'>⚠ {stats['suspicious']}</span>" if stats['suspicious'] else ""
         out: List[str] = []
+        out.append(f"<nav class='section-nav admin-tabs' data-event-id='{esc(event_id)}'><div class='section-nav-links'>"
+                   "<button type='button' class='tab-btn active' data-tab='overview-dashboard'>🏠 Обзор</button>"
+                   "<button type='button' class='tab-btn' data-tab='event-settings'>⚙️ Мероприятие</button>"
+                   f"<button type='button' class='tab-btn' data-tab='participants-module'>👥 Участники <span class='tab-chip' id='chipParticipantsCount'>{stats['participants']}</span></button>"
+                   f"<button type='button' class='tab-btn' data-tab='courses-module'>🧭 Дистанции <span class='tab-chip' id='chipCoursesCount'>{stats['courses']}</span></button>"
+                   f"<button type='button' class='tab-btn' data-tab='cp-module'>🏁 КП / QR <span class='tab-chip' id='chipCpsCount'>{stats['cps']}</span></button>"
+                   f"<button type='button' class='tab-btn' data-tab='timing-module'>⏱ Тайминг <span class='tab-chip' id='chipStagesCount'>{stats['stages']}</span></button>"
+                   f"<button type='button' class='tab-btn' data-tab='results-module'>📊 Результаты<span id='chipSuspiciousWrap'>{suspicious_badge}</span></button>"
+                   "<button type='button' class='tab-btn' data-tab='service-module'>🔧 Служебное</button>"
+                   "</div></nav>")
+
         out.append("<section id='overview-dashboard' class='card module-card tab-panel active'>")
-        out.append("<div class='module-head'><div><div class='eyebrow'>Центр управления</div><h2>Событие сейчас</h2><p class='module-desc'>Старт, финиш, отметки и ситуации, которые требуют внимания организатора.</p></div><div class='overview-refresh'><label class='auto-refresh'><input id='overviewAutoRefresh' type='checkbox' checked> авто, <span id='overviewCountdown'>30</span> сек</label><button type='button' onclick='location.reload()'>↻ Обновить</button></div></div>")
+        out.append("<div class='module-head'><div><div class='eyebrow'>Центр управления</div><h2>Событие сейчас</h2><p class='module-desc'>Старт, финиш, отметки и ситуации, которые требуют внимания организатора.</p></div></div>")
         out.append("<div class='hero'>")
-        out.append(f"<div><h2>{esc(event['event_name'])}</h2><p class='muted'>ID: <code>{esc(event_id)}</code></p></div>")
+        out.append(f"<div><h2>{esc(event['event_name'])}</h2><p class='muted'>ID: <code>{esc(event_id)}</code></p>"
+                   f"<div class='hero-quick-links'>"
+                   f"<a class='hero-pill-btn' target='_blank' href='/public/{urllib.parse.quote(event_id)}/map'>🛰 GPS-карта</a>"
+                   f"<a class='hero-pill-btn' target='_blank' href='/event/{urllib.parse.quote(event_id)}'>🌐 Карточка события</a>"
+                   f"<a class='hero-pill-btn' target='_blank' href='/admin/qr-print?event_id={urllib.parse.quote(event_id)}&kind=pwa'>📱 QR подключения</a>"
+                   f"<a class='hero-pill-btn' href='/download/android/judge.apk'>🧑‍⚖️ Постановщик</a>"
+                   f"</div></div>")
         out.append("<div class='stats'>")
-        out.append(f"<div><b>{stats['participants']}</b><span>участников</span></div>")
-        out.append(f"<div><b>{stats['cps']}</b><span>КП</span></div>")
-        out.append(f"<div><b>{stats['courses']}</b><span>дистанций</span></div>")
-        out.append(f"<div><b>{stats['stages']}</b><span>этапов</span></div>")
-        out.append(f"<div><b>{stats['marks']}</b><span>отметок</span></div>")
-        out.append(f"<div class='{'warn' if stats['suspicious'] else ''}'><b>{stats['suspicious']}</b><span>спорных</span></div>")
-        out.append(f"<div><b>{stats['gps_active']}</b><span>GPS активных</span></div>")
+        out.append(f"<div id='statParticipants'><b>{stats['participants']}</b><span>участников</span></div>")
+        out.append(f"<div id='statCps'><b>{stats['cps']}</b><span>КП</span></div>")
+        out.append(f"<div id='statCourses'><b>{stats['courses']}</b><span>дистанций</span></div>")
+        out.append(f"<div id='statStages'><b>{stats['stages']}</b><span>этапов</span></div>")
+        out.append(f"<div id='statMarks'><b>{stats['marks']}</b><span>отметок</span></div>")
+        out.append(f"<div id='statSuspicious' class='{'warn' if stats['suspicious'] else ''}'><b>{stats['suspicious']}</b><span>спорных</span></div>")
+        out.append(f"<div id='statGps'><b>{stats['gps_active']}</b><span>GPS активных</span></div>")
         out.append("</div></div>")
         out.append("<div class='live-state-grid'>")
-        out.append(f"<button type='button' class='live-state waiting tab-btn' data-tab='participants-module'><span>Ожидают старта</span><b>{len(waiting_rows)}</b><small>из {len(live_rows)} участников</small></button>")
-        out.append(f"<a class='live-state course' target='_blank' href='/public/{urllib.parse.quote(event_id)}/map'><span>На дистанции</span><b>{len(course_rows)}</b><small>открыть GPS-карту</small></a>")
-        out.append(f"<button type='button' class='live-state finished tab-btn' data-tab='results-module'><span>Финишировали</span><b>{len(finished_rows)}</b><small>результаты и протокол</small></button>")
-        out.append(f"<button type='button' class='live-state attention tab-btn' data-tab='results-module'><span>Требуют внимания</span><b>{len(suspicious)}</b><small>спорные отметки</small></button>")
+        out.append(f"<button type='button' class='live-state waiting tab-btn' data-tab='participants-module'><span>Ожидают старта</span><b id='liveWaitingCount'>{len(waiting_rows)}</b><small>из <span id='liveTotalCount'>{len(live_rows)}</span> участников</small></button>")
+        out.append(f"<a class='live-state course' target='_blank' href='/public/{urllib.parse.quote(event_id)}/map'><span>На дистанции</span><b id='liveCourseCount'>{len(course_rows)}</b><small>открыть GPS-карту</small></a>")
+        out.append(f"<button type='button' class='live-state finished tab-btn' data-tab='results-module'><span>Финишировали</span><b id='liveFinishedCount'>{len(finished_rows)}</b><small>результаты и протокол</small></button>")
+        out.append(f"<button type='button' class='live-state attention tab-btn' data-tab='results-module'><span>Требуют внимания</span><b id='liveAttentionCount'>{len(suspicious)}</b><small>спорные отметки</small></button>")
         out.append("</div>")
         out.append("<div class='operations-grid'>")
         out.append("<section class='operations-card'><div class='operations-head'><h3>Последние отметки</h3><button type='button' class='mini tab-btn' data-tab='results-module'>Все отметки</button></div>")
         if latest_marks:
-            out.append("<div class='activity-list'>")
+            out.append("<div class='activity-list' id='overviewActivityList'>")
             for mark in latest_marks:
                 mark_name = " ".join(filter(None, [str(mark["last_name"] or ""), str(mark["first_name"] or "")])).strip() or "Участник"
                 mark_ok = str(mark["status"] or "") == "OK"
-                out.append(f"<div class='activity-row'><span class='activity-icon {'ok' if mark_ok else 'warn'}'>{'✓' if mark_ok else '!'}</span><div><b>КП {esc(mark['cp_id'])} · №{esc(mark['bib_number'])}</b><small>{esc(mark_name)}</small></div><time>{esc(str(mark['timestamp_device'] or ''))}</time></div>")
+                out.append(f"<div class='activity-row' data-mark-id='{esc(mark['mark_id'])}'><span class='activity-icon {'ok' if mark_ok else 'warn'}'>{'✓' if mark_ok else '!'}</span><div><b>КП {esc(mark['cp_id'])} · №{esc(mark['bib_number'])}</b><small>{esc(mark_name)}</small></div><time>{esc(str(mark['timestamp_device'] or ''))}</time></div>")
             out.append("</div>")
         else:
-            out.append("<div class='empty-state'>Отметок пока нет. Они появятся здесь сразу после синхронизации участника.</div>")
+            out.append("<div class='empty-state' id='overviewActivityList'>Отметок пока нет. Они появятся здесь сразу после синхронизации участника.</div>")
         out.append("</section>")
         out.append("<section class='operations-card'><div class='operations-head'><h3>Требует внимания</h3><span class='muted'>проверка готовности</span></div>")
         if attention:
@@ -6041,27 +6263,7 @@ window.addEventListener('online',()=>syncQueue(false));
         out.append(f"<div class='ready-card {'warn' if participants_without_course else 'ok'}'>{'⚠' if participants_without_course else '✓'} Участников без дистанции: {participants_without_course}</div>")
         out.append("</div>")
         out.append(self.readiness_html(db, event_id))
-        out.append("<div class='quick-grid'>")
-        out.append("<button type='button' class='quick-action tab-btn' data-tab='participants-module'>👥 Участники</button>")
-        out.append("<button type='button' class='quick-action tab-btn' data-tab='courses-module'>🧭 Дистанции</button>")
-        out.append("<button type='button' class='quick-action tab-btn' data-tab='cp-module'>🏁 КП / QR</button>")
-        out.append(f"<a class='quick-action' target='_blank' href='/public/{urllib.parse.quote(event_id)}/map'>🛰 GPS-карта</a>")
-        out.append(f"<a class='quick-action' target='_blank' href='/event/{urllib.parse.quote(event_id)}'>🌐 Карточка события</a>")
-        out.append(f"<a class='quick-action' target='_blank' href='/admin/qr-print?event_id={urllib.parse.quote(event_id)}&kind=pwa'>📱 QR подключения</a>")
-        out.append("<a class='quick-action' href='/download/android/judge.apk'>🧑‍⚖️ Скачать постановщика</a>")
-        out.append("</div>")
         out.append("</section>")
-
-        out.append("<nav class='section-nav admin-tabs'><div class='section-nav-title'>Разделы панели</div><div class='section-nav-links'>"
-                   "<button type='button' class='tab-btn active' data-tab='overview-dashboard'>🏠 Обзор</button>"
-                   "<button type='button' class='tab-btn' data-tab='event-settings'>⚙️ Мероприятие</button>"
-                   "<button type='button' class='tab-btn' data-tab='participants-module'>👥 Участники</button>"
-                   "<button type='button' class='tab-btn' data-tab='courses-module'>🧭 Дистанции</button>"
-                   "<button type='button' class='tab-btn' data-tab='cp-module'>🏁 КП / QR</button>"
-                   "<button type='button' class='tab-btn' data-tab='timing-module'>⏱ Тайминг</button>"
-                   "<button type='button' class='tab-btn' data-tab='results-module'>📊 Результаты</button>"
-                   "<button type='button' class='tab-btn' data-tab='service-module'>🔧 Служебное</button>"
-                   "</div></nav>")
 
         out.append("<section id='event-settings' class='card module-card tab-panel'><div class='module-head'><div><h2>1. Настройки мероприятия</h2><p class='module-desc'>Название, дата, место, тип мероприятия, режим старта, финишный КП и ограничения отметки.</p></div></div>")
         out.append("<form method='post' action='/admin/action' class='grid-form'>")
@@ -6167,7 +6369,20 @@ window.addEventListener('online',()=>syncQueue(false));
         out.append("<label class='checkbox'><input type='checkbox' name='replace_marks' value='1'> очистить текущие отметки события перед импортом</label>")
         out.append("<button class='primary' type='submit'>Импортировать XML из текста</button>")
         out.append("</form></details>")
-        out.append("<div class='marks-tools'><input id='marksSearch' type='search' placeholder='Номер, участник или КП'><select id='marksStatus'><option value=''>Все статусы</option><option value='problem'>Только спорные</option><option value='OK'>Только принятые</option></select><span class='muted' id='marksVisibleCount'></span></div>")
+        out.append("<div class='table-filter-bar marks-filter-bar' style='margin: 16px 0;'>"
+                   "<div class='filter-input-wrap'>"
+                   "<span class='search-icon'>🔍</span>"
+                   "<input id='marksSearch' class='search-input' type='search' placeholder='Поиск отметки (номер, участник или КП)...'>"
+                   "</div>"
+                   "<div class='filter-chips'>"
+                   "<select id='marksStatus' style='font-size:13px;padding:6px 12px;border-radius:var(--radius-sm);border:1px solid var(--line);background:#fff;font-weight:600;'>"
+                   "<option value=''>Все статусы</option>"
+                   "<option value='problem'>⚠ Только спорные</option>"
+                   "<option value='OK'>✓ Только принятые</option>"
+                   "</select>"
+                   "</div>"
+                   "<span class='filter-count' id='marksVisibleCount'></span>"
+                   "</div>")
         if suspicious:
             out.append("<h3>Спорные отметки</h3>")
             out.append("<p class='muted'>Проверьте расстояние, точность GPS и флаги. Принятие отметки фиксируется флагом ADMIN_ACCEPTED.</p>")
@@ -6277,6 +6492,500 @@ pre{{white-space:pre-wrap;word-break:break-word;text-align:left;font-size:10px;b
 </style></head><body>
 <div class='header'><div><h1>QR для печати</h1><p>{esc(event['event_name'])}</p></div><button onclick='window.print()'>Печать / сохранить в PDF</button></div>
 <div class='grid'>{''.join(cards)}</div>
+</body></html>"""
+        self.send_text(html_doc, 200, "text/html; charset=utf-8")
+
+    def participant_split_slip_data(self, db: sqlite3.Connection, event_id: str, participant_id: str) -> Dict[str, Any]:
+        p = db.execute("SELECT * FROM participants WHERE event_id=? AND participant_id=?", (event_id, participant_id)).fetchone()
+        if not p:
+            raise HttpError(404, "PARTICIPANT_NOT_FOUND", "Участник не найден")
+        p = row_to_dict(p)
+        event = get_event(db, event_id) or {
+            "event_id": event_id,
+            "event_name": event_id,
+            "start_date": "",
+            "location": "",
+            "finish_cp_id": "FINISH",
+            "server_url": public_base_url(),
+        }
+
+        course_id = str(p.get("course_id") or "")
+        group_name = str(p.get("group_name") or "")
+
+        # Course and controls
+        course = get_course(db, event_id, course_id) or {"course_id": course_id, "course_name": course_id}
+        course_controls = get_course_controls(db, event_id, course_id)
+
+        # Control points coords dictionary
+        cp_rows = db.execute("SELECT cp_id, cp_name, lat, lon FROM control_points WHERE event_id=?", (event_id,)).fetchall()
+        cp_map = {str(r["cp_id"]): row_to_dict(r) for r in cp_rows}
+
+        # Participant marks
+        marks = rows_to_dicts(db.execute(
+            "SELECT mark_id, cp_id, timestamp_device, status, mark_type, device_lat, device_lon FROM marks WHERE event_id=? AND participant_id=? ORDER BY timestamp_device",
+            (event_id, participant_id),
+        ).fetchall())
+
+        mark_by_cp: Dict[str, Dict[str, Any]] = {}
+        for m in marks:
+            mark_by_cp.setdefault(str(m.get("cp_id") or ""), m)
+
+        # Start time
+        start_mark = next((m for m in marks if str(m.get("cp_id") or "").upper() == "START"), None)
+        if start_mark:
+            start_time = str(start_mark.get("timestamp_device") or "")
+        else:
+            start_time = str(p.get("actual_start_time") or p.get("planned_start_time") or "")
+            if not start_time and marks:
+                start_time = str(marks[0].get("timestamp_device") or "")
+
+        # Finish CP and finish mark
+        finish_cp = str(course.get("finish_cp_id") or event.get("finish_cp_id") or "FINISH")
+        finish_mark = next((m for m in reversed(marks) if str(m.get("cp_id") or "") == finish_cp), None)
+        finish_time = str(finish_mark.get("timestamp_device") or "") if finish_mark else ""
+
+        # Result seconds
+        result_sec = seconds_between(start_time, finish_time) if start_time and finish_time else None
+
+        # Determine controls list
+        controls = course_controls if course_controls else [{"sequence": i + 1, "cp_id": m.get("cp_id"), "cp_name": ""} for i, m in enumerate(marks)]
+
+        # Collect leg splits across all participants on this course for ranking
+        all_course_parts = db.execute(
+            "SELECT participant_id, planned_start_time, actual_start_time, group_name FROM participants WHERE event_id=? AND course_id=?",
+            (event_id, course_id),
+        ).fetchall()
+
+        leg_splits_by_cp: Dict[str, List[int]] = {}
+        all_group_results: List[int] = []
+
+        for cp_item in controls:
+            leg_splits_by_cp[str(cp_item.get("cp_id") or "")] = []
+
+        for other_p in all_course_parts:
+            op_id = other_p["participant_id"]
+            op_marks = rows_to_dicts(db.execute(
+                "SELECT cp_id, timestamp_device FROM marks WHERE event_id=? AND participant_id=? ORDER BY timestamp_device",
+                (event_id, op_id),
+            ).fetchall())
+            if not op_marks:
+                continue
+            op_start_mark = next((om for om in op_marks if str(om.get("cp_id") or "").upper() == "START"), None)
+            if op_start_mark:
+                op_start = str(op_start_mark.get("timestamp_device") or "")
+            else:
+                op_start = str(other_p["actual_start_time"] or other_p["planned_start_time"] or op_marks[0]["timestamp_device"])
+            op_map: Dict[str, Dict[str, Any]] = {}
+            for om in op_marks:
+                op_map.setdefault(str(om.get("cp_id") or ""), om)
+
+            # Check other participant finish
+            op_finish_mark = next((om for om in reversed(op_marks) if str(om.get("cp_id") or "") == finish_cp), None)
+            if op_finish_mark and other_p["group_name"] == group_name:
+                op_res = seconds_between(op_start, str(op_finish_mark.get("timestamp_device") or ""))
+                if op_res is not None:
+                    all_group_results.append(op_res)
+
+            # Leg splits for other participant
+            prev_t = op_start
+            for c_obj in controls:
+                cid = str(c_obj.get("cp_id") or "")
+                om_entry = op_map.get(cid)
+                if om_entry and prev_t:
+                    leg_s = seconds_between(prev_t, str(om_entry["timestamp_device"] or ""))
+                    if leg_s is not None:
+                        leg_splits_by_cp[cid].append(leg_s)
+                    prev_t = str(om_entry["timestamp_device"] or "")
+                elif om_entry:
+                    prev_t = str(om_entry["timestamp_device"] or "")
+
+        for cid in leg_splits_by_cp:
+            leg_splits_by_cp[cid].sort()
+
+        all_group_results.sort()
+
+        # Group ranking
+        rank_in_group = None
+        total_in_group = len(all_group_results)
+        gap_to_leader_sec = None
+        if all_group_results and result_sec is not None:
+            leader_sec = all_group_results[0]
+            gap_to_leader_sec = max(0, result_sec - leader_sec)
+            rank_in_group = all_group_results.index(result_sec) + 1 if result_sec in all_group_results else None
+
+        # Build legs
+        legs = []
+        prev_time = start_time
+        prev_lat, prev_lon = None, None
+        total_dist_m = 0.0
+
+        if "START" in cp_map and cp_map["START"].get("lat") is not None:
+            prev_lat = cp_map["START"].get("lat")
+            prev_lon = cp_map["START"].get("lon")
+
+        for c in controls:
+            cp_id = str(c.get("cp_id") or "")
+            cp_info = cp_map.get(cp_id, {})
+            cp_name = cp_info.get("cp_name") or c.get("cp_name") or ""
+            lat = cp_info.get("lat")
+            lon = cp_info.get("lon")
+
+            m = mark_by_cp.get(cp_id)
+            mt = str(m.get("timestamp_device") or "") if m else ""
+
+            cum_sec = seconds_between(start_time, mt) if start_time and mt else None
+            leg_sec = seconds_between(prev_time, mt) if prev_time and mt else None
+            if mt:
+                prev_time = mt
+
+            # Distance
+            dist_m = haversine_m(prev_lat, prev_lon, lat, lon) if prev_lat is not None and lat is not None else None
+            if dist_m:
+                total_dist_m += dist_m
+            if lat is not None and lon is not None:
+                prev_lat, prev_lon = lat, lon
+
+            # Pace & speed
+            pace_sec_km = int((leg_sec * 1000) / dist_m) if leg_sec and dist_m and dist_m > 0 else None
+            speed_kmh = (dist_m / leg_sec * 3.6) if leg_sec and dist_m and leg_sec > 0 else None
+
+            # Leg rank & gap on leg
+            leg_rank = None
+            leg_gap_text = "—"
+            if leg_sec is not None and cp_id in leg_splits_by_cp and leg_splits_by_cp[cp_id]:
+                best_leg = leg_splits_by_cp[cp_id][0]
+                gap_on_leg = leg_sec - best_leg
+                leg_rank = leg_splits_by_cp[cp_id].index(leg_sec) + 1 if leg_sec in leg_splits_by_cp[cp_id] else 1
+                if gap_on_leg == 0:
+                    leg_gap_text = f"0:00 ({leg_rank})"
+                else:
+                    leg_gap_text = f"+{fmt_split(gap_on_leg)} ({leg_rank})"
+
+            status_text = "OK" if m else "ПРОПУСК"
+
+            legs.append({
+                "sequence": c.get("sequence"),
+                "cp_id": cp_id,
+                "cp_name": cp_name,
+                "mark_time": mt[11:19] if len(mt) >= 19 else mt,
+                "leg_seconds": leg_sec,
+                "leg_time_text": fmt_split(leg_sec),
+                "cumulative_seconds": cum_sec,
+                "cumulative_time_text": fmt_split(cum_sec),
+                "distance_m": int(round(dist_m)) if dist_m else None,
+                "pace_text": fmt_pace(pace_sec_km) if pace_sec_km else "—",
+                "speed_text": f"{speed_kmh:.1f}" if speed_kmh else "—",
+                "leg_rank": leg_rank,
+                "leg_gap_text": leg_gap_text,
+                "status": status_text,
+                "ok": bool(m),
+                "is_finish": bool(c.get("is_finish") or cp_id == finish_cp),
+            })
+
+        avg_pace_sec_km = int((result_sec * 1000) / total_dist_m) if result_sec and total_dist_m > 0 else None
+        avg_speed_kmh = (total_dist_m / result_sec * 3.6) if result_sec and total_dist_m > 0 else None
+
+        fio = " ".join(filter(None, [str(p.get("last_name") or ""), str(p.get("first_name") or ""), str(p.get("middle_name") or "")])).strip()
+
+        is_finished = bool(finish_mark)
+        has_all_cps = all(leg["ok"] for leg in legs)
+        status_code = "OK" if (is_finished and has_all_cps) else (p.get("status") if p.get("status") in ("DNF", "DSQ") else ("В ПРОЦЕССЕ" if not is_finished else "НЕ ВСЕ КП"))
+
+        public_url = f"{event.get('server_url') or public_base_url()}/public/{urllib.parse.quote(event_id)}"
+        qr_svg_content = qr_svg(public_url, box_size=3, border=1)
+        if "QR generator unavailable" in qr_svg_content:
+            qr_svg_content = ""
+
+        return {
+            "event": event,
+            "participant": {**p, "fio": fio},
+            "course": course,
+            "controls_count": len(controls),
+            "start_time": start_time[11:19] if len(start_time) >= 19 else start_time,
+            "finish_time": finish_time[11:19] if len(finish_time) >= 19 else (finish_time or "—"),
+            "result_sec": result_sec,
+            "result_text": fmt_split(result_sec) if result_sec is not None else "—",
+            "status_code": status_code,
+            "rank_in_group": rank_in_group,
+            "total_in_group": total_in_group,
+            "gap_to_leader_text": ("ЛИДЕР" if gap_to_leader_sec == 0 else f"+{fmt_split(gap_to_leader_sec)}") if gap_to_leader_sec is not None else "—",
+            "total_distance_m": int(round(total_dist_m)),
+            "total_distance_km": f"{total_dist_m / 1000:.2f}" if total_dist_m > 0 else None,
+            "avg_pace_text": fmt_pace(avg_pace_sec_km) if avg_pace_sec_km else "—",
+            "avg_speed_kmh": f"{avg_speed_kmh:.1f}" if avg_speed_kmh else "—",
+            "legs": legs,
+            "qr_svg": qr_svg_content,
+            "public_url": public_url,
+            "print_time": utc_now()[:19].replace("T", " "),
+        }
+
+    def split_slip_page(self, db: sqlite3.Connection, event_id: str, participant_id: str, query: Dict[str, List[str]], is_public: bool = False) -> None:
+        data = self.participant_split_slip_data(db, event_id, participant_id)
+        ev = data["event"]
+        p = data["participant"]
+        course = data["course"]
+        legs = data["legs"]
+        initial_width = query.get("width", ["80mm"])[0]
+        if initial_width not in ("58mm", "80mm", "210mm"):
+            initial_width = "80mm"
+        auto_print = query.get("auto_print", ["0"])[0] == "1"
+
+        table_rows = []
+        for leg in legs:
+            cls_name = "finish-row" if leg.get("is_finish") else ("missing-row" if not leg["ok"] else "")
+            cp_label = "ФИН" if (leg.get("is_finish") or str(leg["cp_id"]).upper() == "FINISH") else str(leg["cp_id"])
+            table_rows.append(
+                f"<tr class='{cls_name}'>"
+                f"<td>{esc(leg['sequence'])}</td>"
+                f"<td>{esc(cp_label)}</td>"
+                f"<td>{esc(leg['mark_time'] or '—')}</td>"
+                f"<td><b>{esc(leg['leg_time_text'])}</b></td>"
+                f"<td>{esc(leg['cumulative_time_text'])}</td>"
+                f"<td class='col-pace'>{esc(leg['pace_text'])}</td>"
+                f"<td>{esc(leg['leg_gap_text'])}</td>"
+                "</tr>"
+            )
+
+        status_cls = "ok" if data["status_code"] == "OK" else "warn"
+        status_label = "УСПЕШНО (OK)" if data["status_code"] == "OK" else data["status_code"]
+
+        rank_line = ""
+        if data["rank_in_group"] and data["total_in_group"]:
+            rank_line = f"<div class='slip-row'><span>Место в группе:</span><b>{data['rank_in_group']} из {data['total_in_group']} ({data['gap_to_leader_text']})</b></div>"
+
+        back_url = f"/admin?event_id={urllib.parse.quote(event_id)}&tab=participants-module" if not is_public else f"/public/{urllib.parse.quote(event_id)}/participant/{urllib.parse.quote(participant_id)}"
+
+        html_doc = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>Чек со сплитами — №{esc(p['bib_number'])} {esc(p['fio'])}</title>
+<style>
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0; padding: 0; background: #f1f5f9;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  color: #0f172a;
+}}
+.no-print {{
+  background: #0f172a; color: #fff; padding: 12px 20px;
+  display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap;
+  position: sticky; top: 0; z-index: 1000; box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+}}
+.slip-toolbar-left {{ display: flex; align-items: center; gap: 12px; }}
+.btn-back {{
+  background: rgba(255,255,255,0.1); color: #cbd5e1; text-decoration: none;
+  padding: 6px 12px; border-radius: 6px; font-size: 13px; font-weight: 600;
+  border: 1px solid rgba(255,255,255,0.2); transition: all .15s ease;
+}}
+.btn-back:hover {{ background: rgba(255,255,255,0.2); color: #fff; }}
+.toolbar-title {{ font-weight: 700; font-size: 14px; color: #f8fafc; }}
+.fmt-buttons {{ display: flex; gap: 6px; }}
+.fmt-btn {{
+  background: rgba(255,255,255,0.08); color: #cbd5e1; border: 1px solid rgba(255,255,255,0.2);
+  border-radius: 6px; padding: 6px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+  transition: all .15s ease;
+}}
+.fmt-btn:hover {{ background: rgba(255,255,255,0.18); color: #fff; }}
+.fmt-btn.active {{ background: #2563eb; color: #fff; border-color: #2563eb; }}
+.action-buttons {{ display: flex; gap: 10px; align-items: center; }}
+.auto-print-label {{ display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #cbd5e1; cursor: pointer; user-select: none; }}
+.btn-print {{
+  background: #16a34a; color: #fff; border: none; border-radius: 6px;
+  padding: 8px 18px; font-size: 14px; font-weight: 700; cursor: pointer;
+  box-shadow: 0 2px 6px rgba(22, 163, 74, 0.4); transition: all .15s ease;
+}}
+.btn-print:hover {{ background: #15803d; }}
+.btn-close {{
+  background: #334155; color: #cbd5e1; border: none; border-radius: 6px;
+  padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+}}
+.btn-close:hover {{ background: #475569; color: #fff; }}
+.slip-wrapper {{ display: flex; justify-content: center; padding: 30px 16px 60px; }}
+.slip-card {{
+  background: #ffffff; color: #000000; border: 1px solid #cbd5e1; border-radius: 4px;
+  box-shadow: 0 10px 25px rgba(0,0,0,0.08), 0 2px 6px rgba(0,0,0,0.04);
+  padding: 16px 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px; line-height: 1.35;
+  transition: width 0.15s ease, max-width 0.15s ease;
+}}
+.slip-card[data-width='58mm'] {{ width: 58mm; max-width: 58mm; padding: 6px 3px; font-size: 9px; }}
+.slip-card[data-width='58mm'] .slip-table th, .slip-card[data-width='58mm'] .slip-table td {{ padding: 2px 1px; font-size: 8px; letter-spacing: -0.02em; }}
+.slip-card[data-width='80mm'] {{ width: 80mm; max-width: 80mm; padding: 12px 8px; font-size: 11px; }}
+.slip-card[data-width='80mm'] .slip-table th, .slip-card[data-width='80mm'] .slip-table td {{ padding: 3px 2px; font-size: 10px; }}
+.slip-card[data-width='210mm'] {{ width: 190mm; max-width: 190mm; padding: 24px 28px; font-size: 13.5px; }}
+.col-pace {{ display: none; }}
+.slip-card.show-pace .col-pace, .slip-card[data-width='210mm'] .col-pace {{ display: table-cell; }}
+.slip-header {{ text-align: center; margin-bottom: 6px; }}
+.slip-event-name {{ font-weight: 900; font-size: 1.15em; text-transform: uppercase; margin-bottom: 2px; }}
+.slip-meta {{ font-size: 0.9em; color: #333; }}
+.slip-divider {{ border-bottom: 1px dashed #000; margin: 8px 0; }}
+.slip-divider-double {{ border-bottom: 3px double #000; margin: 10px 0; }}
+.slip-person {{ margin: 6px 0; }}
+.slip-bib-row {{ display: flex; justify-content: space-between; align-items: baseline; font-size: 1.25em; font-weight: 900; }}
+.slip-fio {{ font-weight: 800; margin: 2px 0 4px; }}
+.slip-row {{ display: flex; justify-content: space-between; font-size: 0.95em; margin: 2px 0; }}
+.slip-result-box {{ text-align: center; padding: 6px 0; margin: 6px 0; }}
+.slip-result-val {{ font-size: 2em; font-weight: 900; letter-spacing: -0.02em; margin: 2px 0; }}
+.slip-status-badge {{
+  display: inline-block; font-weight: 800; font-size: 0.95em; padding: 2px 8px;
+  border: 1px solid #000; border-radius: 4px; margin-top: 2px;
+}}
+.slip-status-badge.ok {{ background: #000; color: #fff; }}
+.slip-status-badge.warn {{ background: #fff; color: #000; }}
+.slip-table {{ width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 0.95em; }}
+.slip-table th {{ border-bottom: 1px solid #000; padding: 4px 2px; font-weight: 800; text-align: right; white-space: nowrap; }}
+.slip-table th:first-child, .slip-table td:first-child {{ text-align: left; }}
+.slip-table th:nth-child(2), .slip-table td:nth-child(2) {{ text-align: left; }}
+.slip-table td {{ padding: 3px 2px; text-align: right; border-bottom: 1px dotted #bbb; vertical-align: middle; white-space: nowrap; }}
+.slip-table tr.finish-row td {{ border-top: 1px solid #000; border-bottom: 1px solid #000; font-weight: 800; }}
+.slip-table tr.missing-row td {{ text-decoration: line-through; opacity: 0.7; }}
+.slip-footer {{ text-align: center; margin-top: 10px; font-size: 0.88em; }}
+.slip-qr {{ margin: 8px auto 4px; display: flex; justify-content: center; }}
+.slip-qr svg {{ width: 85px; height: 85px; max-width: 85px; max-height: 85px; }}
+.slip-footer-text {{ margin-top: 4px; font-size: 0.88em; color: #444; }}
+@media print {{
+  @page {{ margin: 0; size: auto; }}
+  body, html {{ background: #fff !important; color: #000 !important; margin: 0 !important; padding: 0 !important; }}
+  .no-print {{ display: none !important; }}
+  .slip-wrapper {{ padding: 0 !important; margin: 0 !important; display: block !important; }}
+  .slip-card {{
+    border: none !important; box-shadow: none !important; border-radius: 0 !important;
+    margin: 0 auto !important; page-break-inside: avoid; break-inside: avoid;
+  }}
+  .slip-card[data-width='58mm'] {{ width: 52mm !important; max-width: 52mm !important; padding: 1mm !important; }}
+  .slip-card[data-width='58mm'] .slip-table th, .slip-card[data-width='58mm'] .slip-table td {{ padding: 1px 0.5px !important; font-size: 7.5px !important; }}
+  .slip-card[data-width='80mm'] {{ width: 74mm !important; max-width: 74mm !important; padding: 2mm !important; }}
+  .slip-card[data-width='80mm'] .slip-table th, .slip-card[data-width='80mm'] .slip-table td {{ padding: 2px 1px !important; font-size: 9.5px !important; }}
+  .slip-card[data-width='210mm'] {{ width: 100% !important; max-width: 100% !important; padding: 8mm !important; }}
+}}
+</style>
+</head><body>
+<header class='no-print'>
+  <div class='slip-toolbar-left'>
+    <a class='btn-back' href='{esc(back_url)}'>← Назад</a>
+    <span class='toolbar-title'>Чек со сплитами участника</span>
+  </div>
+  <div class='fmt-buttons'>
+    <button type='button' class='fmt-btn' data-width='58mm'>Термо 58 мм</button>
+    <button type='button' class='fmt-btn active' data-width='80mm'>Термо 80 мм</button>
+    <button type='button' class='fmt-btn' data-width='210mm'>А4</button>
+    <button type='button' class='fmt-btn' id='paceToggleBtn' onclick='togglePace()' title='Показать/скрыть колонку темпа (мин/км)'>+ Темп</button>
+  </div>
+  <div class='action-buttons'>
+    <label class='auto-print-label' title='Автопечать при открытии страницы'>
+      <input type='checkbox' id='autoPrintToggle'> Автопечать
+    </label>
+    <button type='button' class='btn-print' onclick='window.print()'>🖨 Печать (Ctrl+P)</button>
+    <button type='button' class='btn-close' onclick='window.close()'>Закрыть</button>
+  </div>
+</header>
+<main class='slip-wrapper'>
+  <article class='slip-card' id='splitSlipCard' data-width='{initial_width}'>
+    <header class='slip-header'>
+      <div class='slip-event-name'>{esc(ev['event_name'])}</div>
+      <div class='slip-meta'>{esc(ev['start_date'] or '')}{(' · ' + esc(ev['location'])) if ev['location'] else ''}</div>
+      <div class='slip-divider'></div>
+    </header>
+    <section class='slip-person'>
+      <div class='slip-bib-row'>
+        <span>№ {esc(p['bib_number'])}</span>
+        <span style='font-size:0.8em;font-weight:700'>{esc(p['group_name'] or 'Без группы')}</span>
+      </div>
+      <div class='slip-fio'>{esc(p['fio'] or 'Без имени')}</div>
+      <div class='slip-row'><span>Команда:</span><b>{esc(p['organization'] or 'Лично')}</b></div>
+      <div class='slip-row'><span>Дистанция:</span><b>{esc(course['course_name'] or course['course_id'])}</b></div>
+      {f"<div class='slip-row'><span>Чип:</span><b>{esc(p['chip_number'])}</b></div>" if p['chip_number'] else ""}
+      <div class='slip-divider'></div>
+    </section>
+    <section class='slip-result-box'>
+      <div class='slip-row'><span>Старт:</span><b>{esc(data['start_time'] or '—')}</b></div>
+      <div class='slip-row'><span>Финиш:</span><b>{esc(data['finish_time'] or '—')}</b></div>
+      <div class='slip-result-val'>{esc(data['result_text'])}</div>
+      <div><span class='slip-status-badge {status_cls}'>[ {status_label} ]</span></div>
+      {rank_line}
+      {f"<div class='slip-row'><span>Ср. темп:</span><b>{esc(data['avg_pace_text'])} /км · {esc(data['avg_speed_kmh'])} км/ч</b></div>" if data['total_distance_m'] else ""}
+    </section>
+    <div class='slip-divider'></div>
+    <table class='slip-table'>
+      <thead>
+        <tr>
+          <th>№</th>
+          <th>КП</th>
+          <th>Время</th>
+          <th>Сплит</th>
+          <th>Всего</th>
+          <th class='col-pace'>Темп</th>
+          <th>Место (отст)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {''.join(table_rows)}
+      </tbody>
+    </table>
+    <div class='slip-divider'></div>
+    <footer class='slip-footer'>
+      <div class='slip-row'><span>Взято КП:</span><b>{sum(1 for leg in legs if leg['ok'])} из {len(legs)}</b></div>
+      {f"<div class='slip-row'><span>Длина по прямой:</span><b>{data['total_distance_km']} км</b></div>" if data['total_distance_km'] else ""}
+      {f"<div class='slip-qr'>{data['qr_svg']}</div>" if data.get('qr_svg') else ""}
+      <div class='slip-footer-text'>Онлайн-результаты:<br><code>{esc(data['public_url'])}</code></div>
+      <div class='slip-divider'></div>
+      <div class='slip-footer-text'>Сформировано: {esc(data['print_time'])}<br><b>Спасибо за участие!</b></div>
+    </footer>
+  </article>
+</main>
+<script>
+(function(){{
+  const card = document.getElementById('splitSlipCard');
+  const widthButtons = document.querySelectorAll('.fmt-btn[data-width]');
+  const paceBtn = document.getElementById('paceToggleBtn');
+  const autoToggle = document.getElementById('autoPrintToggle');
+  function setWidth(w, save = true) {{
+    if (!card) return;
+    card.dataset.width = w;
+    widthButtons.forEach(b => b.classList.toggle('active', b.dataset.width === w));
+    if (save) {{
+      try {{ localStorage.setItem('mm_slip_width', w); }} catch(e){{}}
+    }}
+  }}
+  try {{
+    const saved = localStorage.getItem('mm_slip_width');
+    if (saved) setWidth(saved, false);
+  }} catch(e){{}}
+  widthButtons.forEach(b => {{
+    b.addEventListener('click', () => setWidth(b.dataset.width));
+  }});
+  window.togglePace = function() {{
+    if (!card || !paceBtn) return;
+    const isShowing = card.classList.toggle('show-pace');
+    paceBtn.classList.toggle('active', isShowing);
+    paceBtn.textContent = isShowing ? '✓ Темп' : '+ Темп';
+    try {{ localStorage.setItem('mm_slip_show_pace', isShowing ? '1' : '0'); }} catch(e){{}}
+  }};
+  try {{
+    if (localStorage.getItem('mm_slip_show_pace') === '1') {{
+      window.togglePace();
+    }}
+  }} catch(e){{}}
+  if (autoToggle) {{
+    try {{
+      const isAuto = localStorage.getItem('mm_slip_autoprint') === '1' || {'true' if auto_print else 'false'};
+      autoToggle.checked = isAuto;
+      autoToggle.addEventListener('change', () => {{
+        try {{ localStorage.setItem('mm_slip_autoprint', autoToggle.checked ? '1' : '0'); }} catch(e){{}}
+      }});
+      if (isAuto) {{
+        setTimeout(() => window.print(), 350);
+      }}
+    }} catch(e){{}}
+  }}
+  window.addEventListener('keydown', (e) => {{
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {{
+      e.preventDefault();
+      window.print();
+    }}
+  }});
+}})();
+</script>
 </body></html>"""
         self.send_text(html_doc, 200, "text/html; charset=utf-8")
 
@@ -6544,8 +7253,33 @@ pre{{white-space:pre-wrap;word-break:break-word;text-align:left;font-size:10px;b
         out.append("<form method='post' action='/admin/action' id='bulkParticipantsForm' onsubmit=\"return prepareBulkParticipantsDelete() && confirm('Удалить выбранных участников и связанные с ними отметки/треки?')\">")
         out.append("<input type='hidden' name='action' value='delete_participants_bulk'><input type='hidden' name='tab' value='participants-module'>")
         out.append(f"<input type='hidden' name='event_id' value='{esc(event_id)}'><input type='hidden' name='confirm' value='yes'><input type='hidden' name='participant_ids' id='bulkParticipantIds'></form>")
-        out.append("<div class='toolbar'><button class='danger' type='submit' form='bulkParticipantsForm'>Удалить выбранных</button><button type='button' onclick=\"document.querySelectorAll('.participant-check').forEach(x=>x.checked=true)\">Выбрать всех</button><button type='button' onclick=\"document.querySelectorAll('.participant-check').forEach(x=>x.checked=false)\">Снять выбор</button></div>")
-        out.append("<div class='table-wrap'><table class='participants-table'><tr><th><input type='checkbox' onclick=\"document.querySelectorAll('.participant-check').forEach(x=>x.checked=this.checked)\"></th><th>Участник</th><th>Группа / дистанция</th><th>Коллектив</th><th>Старт</th><th>Сейчас</th><th>Данные</th><th>GPS</th><th>Управление</th></tr>")
+
+        c_ok = sum(1 for p in participants_list if live_by_id.get(str(p["participant_id"]), {}).get("finish_time"))
+        c_course = sum(1 for p in participants_list if not live_by_id.get(str(p["participant_id"]), {}).get("finish_time") and (live_by_id.get(str(p["participant_id"]), {}).get("first_mark_time") or live_by_id.get(str(p["participant_id"]), {}).get("actual_start_time")))
+        c_warn = sum(1 for p in participants_list if str(p["status"] or "") in ("BLOCKED", "DNF", "DSQ"))
+        c_wait = len(participants_list) - c_ok - c_course - c_warn
+
+        warn_chip = f"<button type='button' class='filter-chip' data-filter='warn'>Сняты / блок <span class='chip-num'>{c_warn}</span></button>" if c_warn else ""
+        out.append(f"""
+        <div class='table-filter-bar'>
+          <div class='search-box'>
+            <span style='color:var(--muted);font-size:14px'>🔍</span>
+            <input id='participantSearch' type='search' placeholder='Поиск по номеру, ФИО, группе, коллективу или чипу...' autocomplete='off'>
+          </div>
+          <div class='filter-chips' id='participantFilterChips'>
+            <button type='button' class='filter-chip active' data-filter='all'>Все <span class='chip-num'>{len(participants_list)}</span></button>
+            <button type='button' class='filter-chip' data-filter='course'>На дистанции <span class='chip-num'>{c_course}</span></button>
+            <button type='button' class='filter-chip' data-filter='ok'>Финишировали <span class='chip-num'>{c_ok}</span></button>
+            <button type='button' class='filter-chip' data-filter='waiting'>Ожидают <span class='chip-num'>{c_wait}</span></button>
+            {warn_chip}
+          </div>
+          <div class='filter-stats'>
+            <span class='muted'>Показано: <b id='participantVisibleCount'>{len(participants_list)}</b> из {len(participants_list)}</span>
+          </div>
+        </div>
+        """)
+        out.append("<div class='toolbar'><button class='danger mini' type='submit' form='bulkParticipantsForm'>Удалить выбранных</button><button type='button' class='mini' onclick=\"document.querySelectorAll('.participant-check').forEach(x=>x.checked=true)\">Выбрать всех</button><button type='button' class='mini' onclick=\"document.querySelectorAll('.participant-check').forEach(x=>x.checked=false)\">Снять выбор</button></div>")
+        out.append("<div class='table-wrap'><table class='participants-table'><thead><tr><th><input type='checkbox' onclick=\"document.querySelectorAll('.participant-check').forEach(x=>x.checked=this.checked)\"></th><th>Участник</th><th>Группа / дистанция</th><th>Коллектив</th><th>Старт</th><th>Сейчас</th><th>Данные</th><th>GPS</th><th>Управление</th></tr></thead><tbody>")
         for p in participants_list:
             fio = " ".join([str(p["last_name"] or ""), str(p["first_name"] or ""), str(p["middle_name"] or "")]).strip()
             live = live_by_id.get(str(p["participant_id"]), {})
@@ -6557,35 +7291,38 @@ pre{{white-space:pre-wrap;word-break:break-word;text-align:left;font-size:10px;b
                 live_text, live_class = str(p["status"]), "warn"
             else:
                 live_text, live_class = "Ожидает старта", "waiting"
-            out.append("<tr>")
+            search_text = f"{p['bib_number']} {fio} {p['group_name'] or ''} {p['organization'] or ''} {p['chip_number'] or ''} {p['participant_id']}".lower()
             color = normalize_hex_color(p['participant_color'] if 'participant_color' in p.keys() else '') or '#1565C0'
-            color_form = f"<form method='post' action='/admin/action' class='inline-form'><input type='hidden' name='action' value='set_participant_color'><input type='hidden' name='tab' value='participants-module'><input type='hidden' name='event_id' value='{esc(event_id)}'><input type='hidden' name='participant_id' value='{esc(p['participant_id'])}'><input type='color' name='participant_color' value='{esc(color)}' style='width:54px;padding:2px'><button type='submit'>OK</button></form>"
-            out.append(f"<td><input class='participant-check' type='checkbox' value='{esc(p['participant_id'])}'></td>")
+            color_form = f"<form method='post' action='/admin/action' class='inline-form'><input type='hidden' name='action' value='set_participant_color'><input type='hidden' name='tab' value='participants-module'><input type='hidden' name='event_id' value='{esc(event_id)}'><input type='hidden' name='participant_id' value='{esc(p['participant_id'])}'><input type='color' name='participant_color' value='{esc(color)}' style='width:34px;height:26px;padding:1px;border:1px solid var(--line);border-radius:4px;cursor:pointer'><button class='mini' type='submit'>OK</button></form>"
             participant_url = f"/public/{urllib.parse.quote(event_id)}/participant/{urllib.parse.quote(str(p['participant_id']))}"
+            out.append(f"<tr data-participant-id='{esc(p['participant_id'])}' data-live-status='{live_class}' data-search='{esc(search_text)}'>")
+            out.append(f"<td><input class='participant-check' type='checkbox' value='{esc(p['participant_id'])}'></td>")
             out.append(f"<td><a class='participant-name' target='_blank' href='{participant_url}'><b>№{esc(p['bib_number'])} · {esc(fio or 'Без имени')}</b></a><small>ID: {esc(p['participant_id'])}<br>{esc(p['birth_year'] or p['birth_date'] or '')} · чип {esc(p['chip_number'] or '—')}</small></td>")
             out.append(f"<td><b>{esc(p['group_name'] or 'Без группы')}</b><small>{esc(p['course_id'] or 'Дистанция не назначена')}</small></td>")
             out.append(f"<td>{esc(p['organization'] or '—')}<small>{esc(p['territory'] or '')}</small></td>")
             out.append(f"<td>{esc(p['planned_start_time'] or '—')}</td>")
             out.append(f"<td><span class='live-badge {live_class}'>{esc(live_text)}</span></td>")
             out.append(f"<td><b>{int(live.get('marks_count') or 0)} КП</b><small>{esc(p['registration_type'] or '')}</small></td>")
-            out.append(f"<td><b>{int(live.get('track_points_count') or 0)} точек</b>{color_form}</td>")
+            out.append(f"<td><div style='display:flex;align-items:center;gap:6px'><b>{int(live.get('track_points_count') or 0)} т.</b>{color_form}</div></td>")
             out.append("<td><div class='row-actions'>")
             out.append(f"<a class='button mini' target='_blank' href='{participant_url}'>Карточка</a>")
+            split_slip_url = f"/admin/split-slip?event_id={urllib.parse.quote(event_id)}&participant_id={urllib.parse.quote(str(p['participant_id']))}"
+            out.append(f"<a class='button mini' target='_blank' href='{split_slip_url}' title='Печать чека со сплитами (термопринтер 58/80 мм или А4)'>🧾 Чек</a>")
             out.append("<form method='post' action='/admin/action' class='inline-form'>")
             out.append("<input type='hidden' name='action' value='set_participant_status'><input type='hidden' name='tab' value='participants-module'>")
             out.append(f"<input type='hidden' name='event_id' value='{esc(event_id)}'>")
             out.append(f"<input type='hidden' name='participant_id' value='{esc(p['participant_id'])}'>")
-            out.append("<select name='status'><option value='REGISTERED'>REGISTERED</option><option value='BLOCKED'>BLOCKED</option><option value='DNF'>DNF</option><option value='DSQ'>DSQ</option></select>")
-            out.append("<button type='submit'>Статус</button></form>")
+            out.append("<select name='status' style='padding:3px 6px;font-size:12px;width:auto'><option value='REGISTERED'>REG</option><option value='BLOCKED'>BLOCK</option><option value='DNF'>DNF</option><option value='DSQ'>DSQ</option></select>")
+            out.append("<button class='mini' type='submit'>Статус</button></form>")
             out.append("<form method='post' action='/admin/action' class='inline-form' onsubmit=\"return confirm('Удалить участника и его отметки/трек?')\">")
             out.append("<input type='hidden' name='action' value='delete_participant'><input type='hidden' name='tab' value='participants-module'><input type='hidden' name='confirm' value='yes'>")
             out.append(f"<input type='hidden' name='event_id' value='{esc(event_id)}'><input type='hidden' name='participant_id' value='{esc(p['participant_id'])}'>")
-            out.append("<button class='danger' type='submit'>Удалить</button></form>")
+            out.append("<button class='danger mini' type='submit'>Удалить</button></form>")
             out.append("</div></td>")
             out.append("</tr>")
         if not participants_list:
-            out.append("<tr><td colspan='9' class='muted'>Участников пока нет.</td></tr>")
-        out.append("</table></div>")
+            out.append("<tr><td colspan='9' class='muted' style='text-align:center;padding:24px'>Участников пока нет.</td></tr>")
+        out.append("</tbody></table></div>")
         out.append("""<script>
 function prepareBulkParticipantsDelete(){
   const ids = Array.from(document.querySelectorAll('.participant-check:checked')).map(x => x.value).filter(Boolean);
@@ -6593,6 +7330,35 @@ function prepareBulkParticipantsDelete(){
   document.getElementById('bulkParticipantIds').value = ids.join(',');
   return true;
 }
+(function(){
+  const search = document.getElementById('participantSearch');
+  const chips = document.querySelectorAll('#participantFilterChips .filter-chip');
+  const countNotice = document.getElementById('participantVisibleCount');
+  let activeFilter = 'all';
+  function filterRows(){
+    const q = (search ? search.value : '').trim().toLowerCase();
+    let visible = 0;
+    document.querySelectorAll('.participants-table tbody tr[data-participant-id]').forEach(row => {
+      const rowSearch = row.dataset.search || '';
+      const rowStatus = row.dataset.liveStatus || '';
+      const matchSearch = !q || rowSearch.includes(q);
+      const matchFilter = activeFilter === 'all' || rowStatus === activeFilter;
+      const show = matchSearch && matchFilter;
+      row.style.display = show ? '' : 'none';
+      if (show) visible++;
+    });
+    if (countNotice) countNotice.textContent = String(visible);
+  }
+  if (search) search.addEventListener('input', filterRows);
+  chips.forEach(chip => {
+    chip.addEventListener('click', () => {
+      chips.forEach(c => c.classList.remove('active'));
+      chip.classList.add('active');
+      activeFilter = chip.dataset.filter || 'all';
+      filterRows();
+    });
+  });
+})();
 </script>""")
         return "".join(out)
 
@@ -6694,15 +7460,1160 @@ function prepareBulkParticipantsDelete(){
 <meta name='viewport' content='width=device-width, initial-scale=1'>
 <title>Мобильная отметка — панель секретариата</title>
 <style>
-:root{--bg:#f5f7fb;--card:#fff;--text:#172033;--muted:#68758a;--line:#dfe5ef;--primary:#2563eb;--danger:#dc2626;--warn:#f59e0b;--ok:#16a34a}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Arial,Helvetica,sans-serif;font-size:15px}.layout{display:grid;grid-template-columns:320px 1fr;min-height:100vh}.sidebar{background:#111827;color:white;padding:22px;position:sticky;top:0;height:100vh;overflow:auto}.sidebar h2{margin-top:0}.content{padding:28px;max-width:1300px}.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px;margin:0 0 18px;box-shadow:0 8px 24px rgba(15,23,42,.06)}.module-card{scroll-margin-top:18px}.section-nav{position:sticky;top:0;z-index:20;background:rgba(245,247,251,.94);backdrop-filter:blur(10px);border:1px solid var(--line);border-radius:18px;padding:12px;margin:0 0 18px;box-shadow:0 8px 22px rgba(15,23,42,.05)}.section-nav-title{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);font-weight:900;margin:0 0 8px}.section-nav-links{display:flex;gap:8px;flex-wrap:wrap}.section-nav a,.section-nav button{display:inline-flex;align-items:center;gap:6px;padding:9px 12px;border:1px solid var(--line);border-radius:999px;background:#fff;color:#1e3a8a;text-decoration:none;font-weight:800;cursor:pointer}.section-nav button.active{background:var(--primary);color:#fff;border-color:var(--primary)}.tab-panel{display:none}.tab-panel.active{display:block}.readiness-grid{display:grid;grid-template-columns:repeat(4,minmax(180px,1fr));gap:10px;margin:16px 0}.ready-card{border-radius:14px;padding:12px;font-weight:800}.ready-card.ok{background:#dcfce7;color:#166534}.ready-card.warn{background:#fef3c7;color:#92400e}.readiness-list{display:grid;gap:8px;margin:12px 0}.ready-line{display:grid;grid-template-columns:1.1fr 1.4fr auto;gap:10px;align-items:center;border:1px solid var(--line);border-radius:14px;padding:10px;background:#fff}.ready-line.ok{border-color:#bbf7d0}.ready-line.warn{border-color:#fde68a;background:#fffbeb}.ready-line span{color:var(--muted)}.mini{padding:6px 9px;border-radius:999px;border:1px solid var(--line);background:#fff;color:#1e3a8a;font-weight:800;cursor:pointer}.ready-card.warn{background:#fef3c7;color:#92400e}.quick-grid{display:grid;grid-template-columns:repeat(3,minmax(160px,1fr));gap:10px;margin-top:14px}.quick-action{display:block;text-align:center;border:1px solid var(--line);border-radius:16px;background:#fff;padding:14px;text-decoration:none;color:#1e3a8a;font-weight:900}.subnav{display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:#f8fafc;border:1px solid var(--line);border-radius:14px;padding:10px;margin:0 0 14px}.subnav span{font-weight:900;color:var(--muted);font-size:12px}.subnav a{background:#eef4ff;color:#1e3a8a;text-decoration:none;border-radius:999px;padding:7px 10px;font-weight:800}.module-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin:0 0 14px}.module-head h2{margin:0}.module-desc{margin:6px 0 0;color:var(--muted);max-width:760px}.group-chips{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 14px}.group-chip{background:#eef4ff;border:1px solid #dbeafe;border-radius:999px;padding:7px 10px;font-weight:800;color:#1e3a8a}.group-chip span{color:var(--muted);font-weight:700}.compact{padding:14px}.event-list{display:flex;flex-direction:column;gap:10px}.event-link{display:block;color:white;text-decoration:none;border:1px solid rgba(255,255,255,.14);padding:12px;border-radius:14px;background:rgba(255,255,255,.06)}.event-link.active{background:#2563eb}.event-link span{display:block;color:#cbd5e1;font-size:12px;margin-top:4px}.hero{display:flex;justify-content:space-between;align-items:center;gap:20px}.stats{display:grid;grid-template-columns:repeat(4,120px);gap:10px}.stats div{border:1px solid var(--line);border-radius:14px;padding:12px;text-align:center}.stats b{display:block;font-size:24px}.stats span{color:var(--muted);font-size:12px}.stats .warn b{color:var(--warn)}label{display:flex;flex-direction:column;gap:6px;font-weight:700;color:#334155}input,select,textarea{width:100%;border:1px solid var(--line);border-radius:12px;padding:10px;font:inherit;background:white}textarea{min-height:110px;font-family:Consolas,monospace;font-size:13px}.small-ta{min-height:70px;max-width:340px}.grid-form{display:grid;grid-template-columns:repeat(3,minmax(180px,1fr));gap:14px}.form-actions{grid-column:1/-1;display:flex;gap:10px}.toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}.inline-form{display:inline-flex;gap:8px;align-items:center;margin:0}button,.button{border:0;border-radius:12px;padding:10px 14px;background:#e5e7eb;color:#111827;text-decoration:none;cursor:pointer;font-weight:700;display:inline-block}button.primary,.button.primary{background:var(--primary);color:white}button.danger,.button.danger{background:var(--danger);color:white}.muted{color:var(--muted)}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:14px}table{border-collapse:collapse;width:100%;background:white}th,td{border-bottom:1px solid var(--line);padding:9px;text-align:left;vertical-align:top}th{background:#f1f5f9;font-size:13px}code{background:#eef2ff;padding:2px 5px;border-radius:6px}.badge{display:inline-block;padding:4px 8px;border-radius:999px;font-weight:700;font-size:12px}.badge.ok{background:#dcfce7;color:#166534}.badge.warn{background:#fef3c7;color:#92400e}.checkbox{justify-content:center}.checkbox input{width:auto}details{border:1px dashed var(--line);border-radius:14px;padding:12px;margin:12px 0}summary{cursor:pointer;font-weight:700}.program-block{border:1px solid var(--line);border-radius:14px;padding:12px;margin:10px 0;background:#f8fafc}.course-chips{display:flex;gap:8px;flex-wrap:wrap}.course-chip{display:grid;gap:2px;border:1px solid var(--line);background:#fff;border-radius:999px;padding:8px 12px}.course-chip b{color:#1d4ed8}.course-chip small{color:var(--muted)}.course-card{border:1px solid var(--line);border-radius:16px;padding:14px;margin:12px 0;background:#fbfdff}.course-card h3{margin:0 0 6px}.admin-topnav{display:flex;justify-content:space-between;align-items:center;gap:12px;background:#0f172a;color:#fff;padding:12px 22px;border-bottom:1px solid rgba(255,255,255,.12)}.admin-brand{color:#fff;text-decoration:none;font-weight:900}.admin-topnav nav{display:flex;gap:10px;flex-wrap:wrap}.admin-topnav a{color:#fff;text-decoration:none;background:rgba(255,255,255,.10);padding:8px 12px;border-radius:10px}.admin-topnav a:hover{background:rgba(255,255,255,.18)}@media(max-width:980px){.layout{grid-template-columns:1fr}.sidebar{position:static;height:auto;padding:14px}.content{padding:12px}.grid-form{grid-template-columns:1fr}.hero{display:block}.stats{grid-template-columns:repeat(2,1fr);margin-top:14px}.readiness-grid,.quick-grid{grid-template-columns:1fr}.section-nav{position:static;border-radius:14px;overflow:auto}.section-nav-links{display:flex;flex-wrap:nowrap;overflow-x:auto;padding-bottom:4px}.section-nav a,.section-nav button{white-space:nowrap}.admin-topnav{display:block;padding:12px}.admin-topnav nav{margin-top:10px;overflow-x:auto;flex-wrap:nowrap}.card{border-radius:14px;padding:14px}.table-wrap{max-width:100%;overflow-x:auto}th,td{font-size:13px;padding:7px}.toolbar{align-items:stretch}.toolbar .button,.toolbar button,.toolbar form{width:100%}.inline-form{display:flex;flex-wrap:wrap;width:100%}input,select,textarea{font-size:16px}}
-</style><style>
-.admin-topnav{position:sticky;top:0;z-index:100}.admin-brand{font-size:18px}.layout{grid-template-columns:280px minmax(0,1fr)}.sidebar{background:linear-gradient(180deg,#0f172a,#172554);padding:18px}.sidebar h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:#94a3b8}.sidebar .card{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.12);box-shadow:none}.sidebar label{color:#dbeafe}.sidebar input,.sidebar select{background:#fff}.event-link{transition:background .15s ease,border-color .15s ease}.event-link:hover{background:rgba(255,255,255,.12);text-decoration:none}.event-link.active{box-shadow:0 8px 24px rgba(37,99,235,.32)}.content{max-width:1500px;width:100%}.workspace-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:18px}.workspace-head h1{margin:0 0 6px}.workspace-user{display:flex;gap:8px;flex-wrap:wrap}.workspace-user a{background:#fff;border:1px solid var(--line);border-radius:999px;padding:8px 12px;text-decoration:none}.sidebar-create summary{cursor:pointer;color:#fff;font-weight:900;padding:4px 0}.sidebar-create[open] summary{margin-bottom:14px}.section-nav{top:66px}.tab-panel>.card:first-child{border-top:4px solid var(--primary)}.eyebrow{font-size:11px;text-transform:uppercase;letter-spacing:.1em;font-weight:900;color:var(--primary);margin-bottom:5px}.overview-refresh{display:flex;align-items:center;gap:10px}.auto-refresh{display:flex;flex-direction:row;align-items:center;gap:5px;font-size:12px;color:var(--muted);white-space:nowrap}.auto-refresh input{width:auto}.live-state-grid{display:grid;grid-template-columns:repeat(4,minmax(150px,1fr));gap:12px;margin:18px 0}.live-state{display:grid;gap:5px;text-align:left;border:1px solid var(--line);border-radius:18px;padding:16px;background:#fff;text-decoration:none;box-shadow:0 5px 16px rgba(15,23,42,.05);color:var(--text)}.live-state span{font-weight:800}.live-state b{font-size:34px;line-height:1}.live-state small{color:var(--muted)}.live-state.waiting{border-top:4px solid #64748b}.live-state.course{border-top:4px solid #2563eb}.live-state.finished{border-top:4px solid #16a34a}.live-state.attention{border-top:4px solid #f97316}.live-state.attention b{color:#c2410c}.operations-grid{display:grid;grid-template-columns:1.4fr 1fr;gap:14px;margin:18px 0}.operations-card{border:1px solid var(--line);border-radius:18px;background:#fff;padding:16px}.operations-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}.operations-head h3{margin:0}.activity-list,.attention-list{display:grid;gap:8px}.activity-row{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:center;padding:10px;border-radius:13px;background:#f8fafc}.activity-row small,.participants-table small{display:block;color:var(--muted);margin-top:4px;line-height:1.35}.activity-row time{font-size:12px;color:var(--muted);text-align:right}.activity-icon{display:grid;place-items:center;width:30px;height:30px;border-radius:50%;font-weight:900}.activity-icon.ok{background:#dcfce7;color:#166534}.activity-icon.warn{background:#ffedd5;color:#9a3412}.attention-row{display:grid;grid-template-columns:1fr auto auto;gap:10px;align-items:center;width:100%;text-align:left;background:#fff7ed;border:1px solid #fed7aa}.attention-row b{font-size:18px;color:#9a3412}.attention-row i{font-style:normal;font-size:12px;color:#9a3412}.empty-state{padding:22px;border:1px dashed var(--line);border-radius:14px;text-align:center;color:var(--muted);background:#f8fafc}.empty-state.success{background:#f0fdf4;border-color:#bbf7d0;color:#166534}.participants-table{min-width:1080px}.participants-table tr:hover td{background:#f8fbff}.participant-name{color:#172033;text-decoration:none}.participant-name:hover{color:var(--primary)}.live-badge{display:inline-block;border-radius:999px;padding:6px 9px;font-size:12px;font-weight:900;white-space:nowrap}.live-badge.ok{background:#dcfce7;color:#166534}.live-badge.course{background:#dbeafe;color:#1d4ed8}.live-badge.waiting{background:#f1f5f9;color:#475569}.live-badge.warn{background:#ffedd5;color:#9a3412}.row-actions{display:grid;gap:7px;min-width:205px}.row-actions .inline-form{display:grid;grid-template-columns:1fr auto}.row-actions .button{width:100%;text-align:center}@media(max-width:1100px){.live-state-grid{grid-template-columns:repeat(2,1fr)}.operations-grid{grid-template-columns:1fr}}@media(max-width:980px){.admin-topnav{position:static}.workspace-head{display:block}.workspace-user{margin-top:12px}.sidebar-create:not([open]){padding:12px}.section-nav{top:0}.overview-refresh{margin-top:10px;flex-wrap:wrap}.live-state-grid{grid-template-columns:1fr 1fr}.activity-row{grid-template-columns:auto 1fr}.activity-row time{grid-column:2;text-align:left}.operations-grid{grid-template-columns:1fr}}@media(max-width:520px){.live-state-grid{grid-template-columns:1fr}}
-</style></head><body><header class='admin-topnav'><a class='admin-brand' href='/'>Мобильная отметка</a><nav><a href='/admin'>Рабочий стол</a><a href='/'>Публичная страница</a><a href='/participant'>Экран участника</a><a href='/logout'>Выйти</a></nav></header>
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --bg: #f8fafc;
+  --card: #ffffff;
+  --text: #0f172a;
+  --muted: #64748b;
+  --line: #e2e8f0;
+  --line-subtle: #f1f5f9;
+  --primary: #2563eb;
+  --primary-hover: #1d4ed8;
+  --primary-subtle: #eff6ff;
+  --primary-border: #bfdbfe;
+  --danger: #dc2626;
+  --danger-hover: #b91c1c;
+  --danger-subtle: #fef2f2;
+  --danger-border: #fecaca;
+  --warn: #d97706;
+  --warn-subtle: #fffbeb;
+  --warn-border: #fde68a;
+  --ok: #16a34a;
+  --ok-subtle: #f0fdf4;
+  --ok-border: #bbf7d0;
+  --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+  --shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.07), 0 2px 4px -2px rgba(0, 0, 0, 0.05);
+  --shadow-md: 0 10px 15px -3px rgba(0, 0, 0, 0.08), 0 4px 6px -4px rgba(0, 0, 0, 0.04);
+  --radius-sm: 8px;
+  --radius: 12px;
+  --radius-lg: 16px;
+  --radius-full: 9999px;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 14.5px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+.layout {
+  display: grid;
+  grid-template-columns: 290px minmax(0, 1fr);
+  min-height: calc(100vh - 57px);
+  transition: grid-template-columns 0.22s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.layout.sidebar-collapsed {
+  grid-template-columns: 0px minmax(0, 1fr);
+}
+.layout.sidebar-collapsed .sidebar {
+  width: 0;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  border-right: none;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+.layout.sidebar-collapsed .content {
+  max-width: 100%;
+}
+.sidebar {
+  background: linear-gradient(180deg, #0f172a 0%, #1e293b 100%);
+  color: #fff;
+  padding: 20px 16px;
+  position: sticky;
+  top: 57px;
+  height: calc(100vh - 57px);
+  overflow-y: auto;
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  transition: width 0.22s cubic-bezier(0.4, 0, 0.2, 1), padding 0.2s ease, opacity 0.15s ease;
+}
+.sidebar-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.sidebar-close-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #94a3b8;
+  border-radius: 6px;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0;
+  transition: all .15s ease;
+}
+.sidebar-close-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  border-color: rgba(255, 255, 255, 0.25);
+}
+.sidebar::-webkit-scrollbar { width: 6px; }
+.sidebar::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 4px; }
+.sidebar h2 {
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #94a3b8;
+  font-weight: 800;
+  margin: 0;
+}
+.sidebar .sidebar-create {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  margin-bottom: 16px;
+}
+.sidebar .sidebar-create summary {
+  color: #e2e8f0;
+  font-weight: 700;
+  font-size: 13.5px;
+  cursor: pointer;
+  user-select: none;
+}
+.sidebar .sidebar-create summary:hover { color: #60a5fa; }
+.sidebar .sidebar-create[open] summary { margin-bottom: 14px; }
+.sidebar label { color: #cbd5e1; font-size: 13px; font-weight: 600; margin-bottom: 10px; }
+.sidebar input, .sidebar select, .sidebar textarea {
+  background: #ffffff;
+  color: #0f172a;
+  border-radius: var(--radius-sm);
+}
+.event-list { display: flex; flex-direction: column; gap: 8px; }
+.event-link {
+  display: block;
+  color: #e2e8f0;
+  text-decoration: none;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.03);
+  transition: all .15s ease;
+  position: relative;
+}
+.event-link:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.18);
+  transform: translateX(2px);
+}
+.event-link.active {
+  background: rgba(37, 99, 235, 0.22);
+  border-color: #3b82f6;
+  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.25);
+}
+.event-link.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 3.5px;
+  background: #3b82f6;
+  border-radius: 0 4px 4px 0;
+}
+.event-link b { display: block; font-size: 14px; color: #fff; line-height: 1.35; }
+.event-link span { display: block; color: #94a3b8; font-size: 12px; margin-top: 4px; font-weight: 500; }
+.content {
+  padding: 24px 32px;
+  max-width: 1560px;
+  width: 100%;
+}
+.admin-topnav {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  background: rgba(15, 23, 42, 0.96);
+  backdrop-filter: blur(12px);
+  color: #fff;
+  padding: 11px 24px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  height: 57px;
+}
+.admin-topnav-left {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.sidebar-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: var(--radius-sm);
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.sidebar-toggle-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+  border-color: rgba(255, 255, 255, 0.3);
+}
+.sidebar-toggle-btn.collapsed-state {
+  background: rgba(37, 99, 235, 0.35);
+  border-color: #3b82f6;
+  color: #fff;
+}
+.admin-brand {
+  color: #fff;
+  text-decoration: none;
+  font-weight: 800;
+  font-size: 16.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.admin-topnav nav { display: flex; gap: 8px; align-items: center; }
+.admin-topnav a {
+  color: #cbd5e1;
+  text-decoration: none;
+  background: rgba(255, 255, 255, 0.06);
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 13.5px;
+  font-weight: 600;
+  transition: all .15s ease;
+}
+.admin-topnav a:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+.workspace-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 20px;
+}
+.workspace-head h1 {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: #0f172a;
+}
+.workspace-head p { margin: 4px 0 0; color: var(--muted); font-size: 13.5px; }
+.workspace-user { display: flex; gap: 8px; align-items: center; }
+.workspace-user a {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-full);
+  padding: 6px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+  text-decoration: none;
+  box-shadow: var(--shadow-sm);
+  transition: all .15s ease;
+}
+.workspace-user a:hover {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 22px;
+  margin: 0 0 20px;
+  box-shadow: var(--shadow);
+}
+.module-card { scroll-margin-top: 130px; }
+.module-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  margin: 0 0 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line-subtle);
+}
+.module-head h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  color: #0f172a;
+}
+.module-desc {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13.5px;
+  max-width: 820px;
+}
+.eyebrow {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-weight: 800;
+  color: var(--primary);
+  margin-bottom: 4px;
+}
+.section-nav {
+  position: sticky;
+  top: 57px;
+  z-index: 85;
+  background: rgba(248, 250, 252, 0.96);
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 8px 14px;
+  margin: 0 0 18px;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.section-nav-links {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.section-nav-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: #ffffff;
+  border: 1px solid var(--line);
+  padding: 4px 11px;
+  border-radius: var(--radius-full);
+  font-size: 12px;
+  box-shadow: var(--shadow-sm);
+  margin-left: auto;
+  user-select: none;
+}
+.live-pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #10b981;
+  display: inline-block;
+  box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7);
+  animation: pulse-green 2s infinite;
+}
+@keyframes pulse-green {
+  0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }
+  70% { transform: scale(1); box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
+  100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+}
+.live-pulse-dot.paused {
+  background: #94a3b8;
+  animation: none;
+  box-shadow: none;
+}
+.live-pulse-dot.offline {
+  background: #ef4444;
+  animation: none;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.2);
+}
+.live-pulse-dot.syncing {
+  background: #3b82f6;
+  animation: pulse-blue 1s infinite;
+}
+@keyframes pulse-blue {
+  0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.7); }
+  70% { transform: scale(1); box-shadow: 0 0 0 6px rgba(59, 130, 246, 0); }
+  100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(59, 130, 246, 0); }
+}
+.live-pulse-status {
+  font-weight: 700;
+  color: #0f172a;
+}
+.live-pulse-time {
+  font-size: 11px;
+  color: #64748b;
+  min-width: 58px;
+}
+.live-refresh-btn {
+  background: none;
+  border: none;
+  color: #475569;
+  cursor: pointer;
+  padding: 2px 5px;
+  font-size: 15px;
+  font-weight: bold;
+  border-radius: 4px;
+  transition: all .15s ease;
+  line-height: 1;
+}
+.live-refresh-btn:hover {
+  background: #f1f5f9;
+  color: var(--primary);
+  transform: rotate(45deg);
+}
+.live-auto-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  font-size: 11px;
+  color: #475569;
+  font-weight: 600;
+  border-left: 1px solid var(--line);
+  padding-left: 8px;
+}
+.live-auto-label input {
+  margin: 0;
+  cursor: pointer;
+}
+@keyframes row-flash {
+  0% { background-color: #dbeafe; }
+  100% { background-color: transparent; }
+}
+.row-updated {
+  animation: row-flash 1.6s ease-out;
+}
+.row-fade-out {
+  opacity: 0;
+  transform: translateX(-15px);
+  transition: all 0.25s ease-out;
+}
+.admin-toast-container {
+  position: fixed;
+  bottom: 24px;
+  right: 24px;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  pointer-events: none;
+}
+.admin-toast {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  background: #0f172a;
+  color: #fff;
+  padding: 12px 18px;
+  border-radius: var(--radius);
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.25), 0 8px 10px -6px rgba(0, 0, 0, 0.2);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  transform: translateY(20px);
+  opacity: 0;
+  transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.admin-toast.show {
+  transform: translateY(0);
+  opacity: 1;
+}
+.admin-toast.success { background: #064e3b; color: #ecfdf5; border: 1px solid #059669; }
+.admin-toast.warn { background: #78350f; color: #fffbeb; border: 1px solid #d97706; }
+.admin-toast.danger { background: #7f1d1d; color: #fef2f2; border: 1px solid #dc2626; }
+.admin-toast.info { background: #1e293b; color: #f8fafc; border: 1px solid #334155; }
+.section-nav-links {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.section-nav button.tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-full);
+  background: #fff;
+  color: #334155;
+  text-decoration: none;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all .15s ease;
+  user-select: none;
+}
+.section-nav button.tab-btn:hover {
+  background: #f1f5f9;
+  color: #0f172a;
+  border-color: #cbd5e1;
+}
+.section-nav button.tab-btn.active {
+  background: var(--primary);
+  color: #fff;
+  border-color: var(--primary);
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.35);
+}
+.tab-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #334155;
+  line-height: 1.3;
+}
+.section-nav button.tab-btn.active .tab-chip {
+  background: rgba(255, 255, 255, 0.25);
+  color: #fff;
+}
+.tab-chip.warn {
+  background: #fef3c7;
+  color: #92400e;
+}
+.section-nav button.tab-btn.active .tab-chip.warn {
+  background: #fef08a;
+  color: #854d0e;
+}
+.tab-panel { display: none; }
+.tab-panel.active { display: block; }
+.hero {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 20px;
+  background: linear-gradient(135deg, #eff6ff 0%, #f8fafc 100%);
+  border: 1px solid var(--primary-border);
+  border-radius: var(--radius);
+  padding: 18px 22px;
+  margin-bottom: 18px;
+}
+.hero h2 { margin: 0; font-size: 20px; font-weight: 800; color: #1e3a8a; }
+.hero-quick-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 10px;
+}
+.hero-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: #fff;
+  color: #1e3a8a;
+  border: 1px solid var(--primary-border);
+  padding: 5px 11px;
+  border-radius: var(--radius-full);
+  font-size: 12.5px;
+  font-weight: 700;
+  text-decoration: none;
+  box-shadow: var(--shadow-sm);
+  transition: all .15s ease;
+}
+.hero-pill-btn:hover {
+  background: #eff6ff;
+  border-color: #3b82f6;
+  color: #1d4ed8;
+  transform: translateY(-1px);
+}
+.stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(100px, 1fr));
+  gap: 8px;
+}
+.stats div {
+  border: 1px solid var(--line);
+  background: #fff;
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  text-align: center;
+  box-shadow: var(--shadow-sm);
+}
+.stats b {
+  display: block;
+  font-size: 22px;
+  font-weight: 800;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+.stats span { color: var(--muted); font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
+.stats .warn b { color: var(--warn); }
+.live-state-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(150px, 1fr));
+  gap: 12px;
+  margin: 18px 0;
+}
+.live-state {
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px;
+  background: #fff;
+  text-decoration: none;
+  box-shadow: var(--shadow-sm);
+  color: var(--text);
+  transition: transform .15s ease, box-shadow .15s ease;
+  cursor: pointer;
+}
+.live-state:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow);
+}
+.live-state span { font-weight: 700; font-size: 13.5px; }
+.live-state b {
+  font-size: 32px;
+  line-height: 1;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  margin: 4px 0;
+}
+.live-state small { color: var(--muted); font-size: 12px; }
+.live-state.waiting { border-top: 4px solid #64748b; }
+.live-state.course { border-top: 4px solid #2563eb; }
+.live-state.finished { border-top: 4px solid #16a34a; }
+.live-state.attention { border-top: 4px solid #ea580c; background: #fffaf5; }
+.live-state.attention b { color: #c2410c; }
+.operations-grid {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  gap: 16px;
+  margin: 18px 0;
+}
+.operations-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #fff;
+  padding: 18px;
+  box-shadow: var(--shadow-sm);
+}
+.operations-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line-subtle);
+}
+.operations-head h3 { margin: 0; font-size: 15px; font-weight: 700; }
+.activity-list, .attention-list { display: grid; gap: 8px; }
+.activity-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: #f8fafc;
+  border: 1px solid var(--line-subtle);
+}
+.activity-row small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+.activity-row time { font-size: 12px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
+.activity-icon {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  font-weight: 800;
+  font-size: 12px;
+}
+.activity-icon.ok { background: var(--ok-subtle); color: var(--ok); border: 1px solid var(--ok-border); }
+.activity-icon.warn { background: var(--warn-subtle); color: var(--warn); border: 1px solid var(--warn-border); }
+.attention-row {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 10px;
+  align-items: center;
+  width: 100%;
+  text-align: left;
+  background: var(--warn-subtle);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-sm);
+  padding: 10px 14px;
+  cursor: pointer;
+  transition: all .15s ease;
+}
+.attention-row:hover { background: #fef3c7; }
+.attention-row b { font-size: 16px; color: #9a3412; font-variant-numeric: tabular-nums; }
+.attention-row i { font-style: normal; font-size: 12px; font-weight: 700; color: #9a3412; }
+.readiness-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(180px, 1fr));
+  gap: 10px;
+  margin: 16px 0;
+}
+.ready-card {
+  border-radius: var(--radius-sm);
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ready-card.ok { background: var(--ok-subtle); color: #166534; border: 1px solid var(--ok-border); }
+.ready-card.warn { background: var(--warn-subtle); color: #92400e; border: 1px solid var(--warn-border); }
+.btn-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: #f1f5f9;
+  color: #334155;
+  border: 1px solid var(--line);
+  padding: 7px 14px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all .15s ease;
+}
+.btn-refresh:hover {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+.readiness-details {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #fff;
+  padding: 14px 18px;
+  margin: 16px 0;
+  box-shadow: var(--shadow-sm);
+}
+.readiness-summary {
+  font-size: 15px;
+  font-weight: 800;
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  user-select: none;
+}
+.readiness-badge {
+  display: inline-block;
+  background: #f1f5f9;
+  color: #334155;
+  font-size: 12.5px;
+  font-weight: 800;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+}
+.readiness-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 14px;
+}
+.ready-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: #f8fafc;
+  border-left: 3px solid transparent;
+  transition: background 0.15s ease;
+}
+.ready-line:hover {
+  background: #f1f5f9;
+}
+.ready-line.ok {
+  border-left-color: var(--ok);
+}
+.ready-line.warn {
+  border-left-color: var(--warn);
+  background: #fffbeb;
+}
+.ready-line.warn:hover {
+  background: #fef3c7;
+}
+.ready-link-btn {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--primary);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  text-align: left;
+}
+.ready-link-btn .ready-icon {
+  font-size: 13px;
+  font-weight: 900;
+}
+.ready-line.ok .ready-icon {
+  color: var(--ok);
+}
+.ready-line.warn .ready-icon {
+  color: var(--warn);
+}
+.ready-link-btn .ready-title-text {
+  text-decoration: underline;
+  text-decoration-color: rgba(37, 99, 235, 0.4);
+  text-underline-offset: 3px;
+}
+.ready-link-btn:hover .ready-title-text {
+  color: var(--primary-hover);
+  text-decoration-color: var(--primary-hover);
+}
+.ready-line.ok .ready-link-btn .ready-title-text {
+  color: #15803d;
+  text-decoration-color: rgba(22, 163, 74, 0.4);
+}
+.ready-line.ok .ready-link-btn:hover .ready-title-text {
+  color: #166534;
+  text-decoration-color: #166534;
+}
+.ready-line.warn .ready-link-btn .ready-title-text {
+  color: #b45309;
+  text-decoration-color: rgba(217, 119, 6, 0.4);
+}
+.ready-line.warn .ready-link-btn:hover .ready-title-text {
+  color: #92400e;
+  text-decoration-color: #92400e;
+}
+.ready-link-btn .ready-arrow {
+  opacity: 0.5;
+  font-size: 13px;
+  transition: transform 0.15s ease, opacity 0.15s ease;
+}
+.ready-link-btn:hover .ready-arrow {
+  opacity: 1;
+  transform: translateX(3px);
+}
+.ready-static-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 700;
+}
+.ready-detail {
+  font-size: 13px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ready-line.warn .ready-detail {
+  color: #92400e;
+  font-weight: 600;
+}
+.quick-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+.quick-action {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  text-align: center;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: #fff;
+  padding: 12px 10px;
+  text-decoration: none;
+  color: #1e3a8a;
+  font-weight: 700;
+  font-size: 13px;
+  box-shadow: var(--shadow-sm);
+  transition: all .15s ease;
+  cursor: pointer;
+}
+.quick-action:hover {
+  background: var(--primary-subtle);
+  border-color: var(--primary-border);
+  transform: translateY(-1px);
+}
+.subnav {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+  background: #f8fafc;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+  margin: 0 0 16px;
+}
+.subnav span { font-weight: 800; color: var(--muted); font-size: 11.5px; text-transform: uppercase; }
+.subnav a {
+  background: #fff;
+  border: 1px solid var(--line);
+  color: #1e40af;
+  text-decoration: none;
+  border-radius: var(--radius-full);
+  padding: 4px 10px;
+  font-weight: 700;
+  font-size: 12.5px;
+  transition: all .15s ease;
+}
+.subnav a:hover { background: #e0e7ff; border-color: #c7d2fe; }
+.group-chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 14px; }
+.group-chip {
+  background: #eff6ff;
+  border: 1px solid #dbeafe;
+  border-radius: var(--radius-full);
+  padding: 5px 12px;
+  font-weight: 700;
+  font-size: 12.5px;
+  color: #1d4ed8;
+}
+.group-chip span { color: var(--muted); font-weight: 600; }
+.table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #fff;
+  box-shadow: var(--shadow-sm);
+  max-height: 78vh;
+  position: relative;
+}
+table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+th, td {
+  padding: 10px 14px;
+  text-align: left;
+  vertical-align: middle;
+  border-bottom: 1px solid var(--line);
+}
+th {
+  background: #f8fafc;
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #475569;
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  box-shadow: 0 1px 0 var(--line);
+}
+tbody tr:hover td { background: #f8fafc; }
+tbody tr:last-child td { border-bottom: none; }
+.participants-table { min-width: 1100px; }
+.participant-name { color: #0f172a; text-decoration: none; font-weight: 700; }
+.participant-name:hover { color: var(--primary); text-decoration: underline; }
+.live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: var(--radius-full);
+  padding: 3px 9px;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.live-badge::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.live-badge.ok { background: var(--ok-subtle); color: var(--ok); border: 1px solid var(--ok-border); }
+.live-badge.ok::before { background: var(--ok); }
+.live-badge.course { background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; }
+.live-badge.course::before { background: #2563eb; }
+.live-badge.waiting { background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; }
+.live-badge.waiting::before { background: #94a3b8; }
+.live-badge.warn { background: var(--warn-subtle); color: var(--warn); border: 1px solid var(--warn-border); }
+.live-badge.warn::before { background: var(--warn); }
+.badge {
+  display: inline-block;
+  padding: 3px 8px;
+  border-radius: var(--radius-full);
+  font-weight: 700;
+  font-size: 11.5px;
+}
+.badge.ok { background: var(--ok-subtle); color: #166534; border: 1px solid var(--ok-border); }
+.badge.warn { background: var(--warn-subtle); color: #92400e; border: 1px solid var(--warn-border); }
+.row-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+label { display: flex; flex-direction: column; gap: 5px; font-weight: 600; font-size: 13.5px; color: #334155; }
+input, select, textarea {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 9px 12px;
+  font-family: inherit;
+  font-size: 14px;
+  background: #ffffff;
+  color: #0f172a;
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+input:focus, select:focus, textarea:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
+}
+textarea { min-height: 100px; font-family: var(--font-mono); font-size: 13px; line-height: 1.45; }
+.grid-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+.form-actions { grid-column: 1 / -1; display: flex; gap: 10px; margin-top: 4px; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0; }
+.inline-form { display: inline-flex; gap: 6px; align-items: center; margin: 0; }
+button, .button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  padding: 8px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: #fff;
+  color: #334155;
+  text-decoration: none;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: all .15s ease;
+}
+button:hover, .button:hover { background: #f8fafc; border-color: #cbd5e1; color: #0f172a; }
+button.primary, .button.primary {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.3);
+}
+button.primary:hover, .button.primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+button.danger, .button.danger {
+  background: var(--danger-subtle);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+button.danger:hover, .button.danger:hover {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #ffffff;
+}
+.mini { padding: 4px 9px; font-size: 12px; border-radius: var(--radius-sm); }
+details {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  margin: 14px 0;
+  background: #fff;
+}
+details[open] { box-shadow: var(--shadow-sm); }
+summary {
+  cursor: pointer;
+  font-weight: 700;
+  font-size: 14px;
+  color: #1e293b;
+  user-select: none;
+}
+summary:hover { color: var(--primary); }
+.table-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: #f8fafc;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 10px 14px;
+  margin: 14px 0;
+}
+.table-filter-bar .search-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 280px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 0 10px;
+}
+.table-filter-bar .search-box input {
+  border: none;
+  padding: 8px 0;
+  background: transparent;
+  box-shadow: none;
+}
+.filter-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.filter-chip {
+  padding: 5px 11px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--line);
+  background: #fff;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #475569;
+  cursor: pointer;
+  transition: all .15s ease;
+}
+.filter-chip:hover { background: #f1f5f9; color: #0f172a; }
+.filter-chip.active { background: #1e293b; color: #fff; border-color: #1e293b; }
+.filter-chip .chip-num {
+  font-size: 11px;
+  font-weight: 700;
+  opacity: 0.8;
+  margin-left: 3px;
+}
+code {
+  font-family: var(--font-mono);
+  background: #f1f5f9;
+  color: #0f172a;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 12.5px;
+}
+.checkbox {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.checkbox input { width: auto; }
+@media (max-width: 980px) {
+  .layout { grid-template-columns: 1fr; }
+  .sidebar { position: static; height: auto; }
+  .content { padding: 16px; }
+  .hero { flex-direction: column; align-items: stretch; }
+  .stats { grid-template-columns: repeat(2, 1fr); }
+  .live-state-grid { grid-template-columns: 1fr 1fr; }
+  .operations-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 600px) {
+  .live-state-grid { grid-template-columns: 1fr; }
+  .stats { grid-template-columns: 1fr 1fr; }
+}
+</style>
+</head><body><header class='admin-topnav'><div class='admin-topnav-left'><button type='button' id='sidebarToggle' class='sidebar-toggle-btn' title='Свернуть / развернуть меню мероприятий (Ctrl+B)' aria-label='Переключить меню'><svg width='17' height='17' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='3' width='18' height='18' rx='2'></rect><line x1='9' y1='3' x2='9' y2='21'></line></svg><span class='toggle-text'>Мероприятия</span></button><a class='admin-brand' href='/admin'>🧭 Мобильная отметка</a><span class='live-pulse-dot' id='livePulseDot' title='Автообновление данных активно (R для обновления)'></span></div><nav><a href='/admin'>Рабочий стол</a><a href='/' target='_blank'>Публичная витрина</a><a href='/participant' target='_blank'>Экран участника</a><a href='/logout'>Выйти</a></nav></header>
         """
 
     def admin_footer(self) -> str:
         return """
+<div class='admin-toast-container' id='adminToastContainer'></div>
 <script>
 document.querySelectorAll('textarea[readonly]').forEach(t=>{t.title='Нажмите, чтобы выделить текст';});
 (function(){
@@ -6717,26 +8628,431 @@ document.querySelectorAll('textarea[readonly]').forEach(t=>{t.title='Нажми�
       url.searchParams.set('tab', id);
       history.replaceState(null, '', url.toString());
     }
-    const nav = document.querySelector('.section-nav');
-    // Не прокручиваем страницу: вкладки переключаются на месте.
   }
   buttons.forEach(b => b.addEventListener('click', () => showTab(b.dataset.tab)));
   const params = new URLSearchParams(window.location.search);
   const initial = params.get('tab') || (location.hash ? location.hash.slice(1) : '') || 'overview-dashboard';
   if (panels.some(p => p.id === initial)) showTab(initial, false);
-  const autoRefresh = document.getElementById('overviewAutoRefresh');
-  const countdown = document.getElementById('overviewCountdown');
-  let seconds = 30;
-  if (autoRefresh && countdown) setInterval(() => {
-    if (!autoRefresh.checked || !document.getElementById('overview-dashboard')?.classList.contains('active')) {
-      seconds = 30;
-      countdown.textContent = String(seconds);
-      return;
+})();
+(function(){
+  const layout = document.getElementById('adminLayout') || document.querySelector('.layout');
+  const toggleBtn = document.getElementById('sidebarToggle');
+  const closeBtn = document.getElementById('sidebarCloseBtn');
+  if (!layout) return;
+
+  function setSidebar(collapsed, save = true) {
+    layout.classList.toggle('sidebar-collapsed', collapsed);
+    if (toggleBtn) {
+      toggleBtn.classList.toggle('collapsed-state', collapsed);
+      toggleBtn.title = collapsed ? 'Развернуть меню мероприятий (Ctrl+B)' : 'Свернуть меню мероприятий (Ctrl+B)';
     }
-    seconds -= 1;
-    countdown.textContent = String(seconds);
-    if (seconds <= 0) location.reload();
-  }, 1000);
+    if (save) {
+      try { localStorage.setItem('mm_sidebar_collapsed', collapsed ? '1' : '0'); } catch(e){}
+    }
+  }
+
+  try {
+    if (localStorage.getItem('mm_sidebar_collapsed') === '1') {
+      setSidebar(true, false);
+    }
+  } catch(e){}
+
+  if (toggleBtn) {
+    toggleBtn.addEventListener('click', () => {
+      const isCollapsed = layout.classList.contains('sidebar-collapsed');
+      setSidebar(!isCollapsed);
+    });
+  }
+  if (closeBtn) {
+    closeBtn.addEventListener('click', () => setSidebar(true));
+  }
+  window.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+      e.preventDefault();
+      setSidebar(!layout.classList.contains('sidebar-collapsed'));
+    }
+  });
+})();
+
+// --- TOAST NOTIFICATIONS ---
+function showAdminToast(msg, type = 'success', duration = 3500) {
+  let container = document.getElementById('adminToastContainer');
+  if (!container) {
+    container = document.createElement('div');
+    container.id = 'adminToastContainer';
+    container.className = 'admin-toast-container';
+    document.body.appendChild(container);
+  }
+  const icons = { success: '✓', danger: '✕', warn: '⚠', info: 'ℹ' };
+  const toast = document.createElement('div');
+  toast.className = 'admin-toast ' + (type || 'success');
+  toast.innerHTML = `<span style='font-size:16px;'>${icons[type] || '•'}</span><span>${escapeHtml(msg)}</span>`;
+  container.appendChild(toast);
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => toast.classList.add('show'));
+  });
+  setTimeout(() => {
+    toast.classList.remove('show');
+    setTimeout(() => toast.remove(), 300);
+  }, duration);
+}
+
+function escapeHtml(str) {
+  if (!str) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
+// --- LIVE POLLING MANAGER ---
+window.adminLivePoll = {
+  intervalMs: 4000,
+  timer: null,
+  lastSyncTime: Date.now(),
+  isSyncing: false,
+  enabled: true,
+  eventId: '',
+
+  init: function() {
+    const nav = document.querySelector('.section-nav.admin-tabs');
+    if (!nav) return;
+    this.eventId = nav.dataset.eventId || '';
+    if (!this.eventId) return;
+
+    window.addEventListener('keydown', (e) => {
+      const tag = (document.activeElement && document.activeElement.tagName) || '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'r' || e.key === 'R' || e.key === 'к' || e.key === 'К') {
+        if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          this.syncNow(true);
+        }
+      }
+    });
+
+    this.updateDot();
+    if (this.enabled) {
+      this.scheduleNext(this.intervalMs);
+    }
+  },
+
+  scheduleNext: function(delay) {
+    if (this.timer) clearTimeout(this.timer);
+    if (!this.enabled) return;
+    this.timer = setTimeout(() => this.runPoll(), delay || this.intervalMs);
+  },
+
+  updateDot: function(state) {
+    const dot = document.getElementById('livePulseDot');
+    if (!dot) return;
+    if (state === 'syncing') {
+      dot.className = 'live-pulse-dot syncing';
+      dot.title = 'Синхронизация данных...';
+    } else if (state === 'offline') {
+      dot.className = 'live-pulse-dot offline';
+      dot.title = 'Офлайн: связь с сервером потеряна';
+    } else {
+      dot.className = 'live-pulse-dot';
+      dot.title = 'Автообновление активно (R для обновления)';
+    }
+  },
+
+  syncNow: function(manual = false) {
+    if (this.isSyncing) return;
+    this.runPoll(manual);
+  },
+
+  runPoll: async function(manual = false) {
+    if (!this.eventId || this.isSyncing) return;
+    this.isSyncing = true;
+    this.updateDot('syncing');
+
+    try {
+      const resp = await fetch('/admin/live?event_id=' + encodeURIComponent(this.eventId), {
+        headers: { 'Accept': 'application/json' }
+      });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const data = await resp.json();
+      if (data && data.ok) {
+        this.applyData(data);
+        this.lastSyncTime = Date.now();
+        this.updateTick();
+        this.updateDot();
+        if (manual) showAdminToast('Данные актуальны', 'info', 1800);
+      }
+    } catch(err) {
+      this.updateDot('offline');
+    } finally {
+      this.isSyncing = false;
+      if (this.enabled) {
+        this.scheduleNext(this.intervalMs);
+      }
+    }
+  },
+
+  applyData: function(data) {
+    if (data.stats) {
+      const s = data.stats;
+      const setVal = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) {
+          const b = el.tagName === 'B' ? el : el.querySelector('b') || el;
+          b.textContent = val;
+        }
+      };
+      setVal('chipParticipantsCount', s.participants);
+      setVal('chipCoursesCount', s.courses);
+      setVal('chipCpsCount', s.cps);
+      setVal('chipStagesCount', s.stages);
+
+      const wrap = document.getElementById('chipSuspiciousWrap');
+      if (wrap) {
+        wrap.innerHTML = s.suspicious > 0 ? ` <span class='tab-chip warn'>⚠ ${s.suspicious}</span>` : '';
+      }
+
+      setVal('statParticipants', s.participants);
+      setVal('statCps', s.cps);
+      setVal('statCourses', s.courses);
+      setVal('statStages', s.stages);
+      setVal('statMarks', s.marks);
+      setVal('statGps', s.gps_active);
+
+      const statSusp = document.getElementById('statSuspicious');
+      if (statSusp) {
+        const b = statSusp.querySelector('b');
+        if (b) b.textContent = s.suspicious;
+        statSusp.className = s.suspicious > 0 ? 'warn' : '';
+      }
+
+      setVal('liveWaitingCount', s.waiting);
+      setVal('liveCourseCount', s.course);
+      setVal('liveFinishedCount', s.finished);
+      setVal('liveAttentionCount', s.suspicious);
+      setVal('liveTotalCount', s.participants);
+    }
+
+    if (data.participant_states) {
+      for (const [pid, st] of Object.entries(data.participant_states)) {
+        const row = document.querySelector(`.participants-table tbody tr[data-participant-id="${pid}"]`);
+        if (!row) continue;
+        const badge = row.querySelector('.live-badge');
+        let changed = false;
+        if (badge && (badge.textContent !== st.live_status_text || !badge.classList.contains(st.live_status_class))) {
+          badge.textContent = st.live_status_text;
+          badge.className = 'live-badge ' + st.live_status_class;
+          row.dataset.liveStatus = st.live_status_class;
+          changed = true;
+        }
+        const marksB = row.querySelector('td:nth-child(7) b');
+        const marksStr = st.marks_count + ' КП';
+        if (marksB && marksB.textContent !== marksStr) {
+          marksB.textContent = marksStr;
+          changed = true;
+        }
+        const trackB = row.querySelector('td:nth-child(8) b');
+        const trackStr = st.track_points_count + ' т.';
+        if (trackB && trackB.textContent !== trackStr) {
+          trackB.textContent = trackStr;
+          changed = true;
+        }
+        if (changed) {
+          row.classList.remove('row-updated');
+          void row.offsetWidth;
+          row.classList.add('row-updated');
+        }
+      }
+    }
+
+    if (data.latest_marks && data.latest_marks.length) {
+      const container = document.getElementById('overviewActivityList');
+      if (container) {
+        if (container.classList.contains('empty-state')) {
+          container.className = 'activity-list';
+          container.innerHTML = '';
+        }
+        const existingIds = new Set(Array.from(container.querySelectorAll('[data-mark-id]')).map(el => el.dataset.markId));
+        let hasNew = false;
+        for (const m of data.latest_marks) {
+          if (!existingIds.has(m.mark_id)) {
+            hasNew = true;
+            break;
+          }
+        }
+        if (hasNew) {
+          let html = '';
+          for (const mark of data.latest_marks.slice(0, 6)) {
+            const isNew = !existingIds.has(mark.mark_id);
+            const iconCls = mark.ok ? 'ok' : 'warn';
+            const iconSym = mark.ok ? '✓' : '!';
+            const animCls = isNew ? ' row-updated' : '';
+            html += `<div class='activity-row${animCls}' data-mark-id='${escapeHtml(mark.mark_id)}'>` +
+                    `<span class='activity-icon ${iconCls}'>${iconSym}</span>` +
+                    `<div><b>КП ${escapeHtml(mark.cp_id)} · №${escapeHtml(mark.bib_number)}</b><small>${escapeHtml(mark.name)}</small></div>` +
+                    `<time>${escapeHtml(mark.timestamp)}</time>` +
+                    `</div>`;
+          }
+          container.innerHTML = html;
+        }
+      }
+    }
+  }
+};
+
+// --- AJAX FORMS INTERCEPTOR ---
+(function() {
+  document.addEventListener('submit', async function(e) {
+    const form = e.target;
+    if (!form || form.getAttribute('action') !== '/admin/action') return;
+
+    // Skip file upload forms with selected files
+    const fileInput = form.querySelector('input[type="file"]');
+    if (fileInput && fileInput.files && fileInput.files.length > 0) return;
+
+    e.preventDefault();
+
+    const action = form.querySelector('input[name="action"]')?.value || '';
+    const submitBtn = form.querySelector('button[type="submit"]') || form.querySelector('button');
+    const origBtnText = submitBtn ? submitBtn.innerHTML : '';
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.style.opacity = '0.6';
+    }
+
+    try {
+      const formData = new FormData(form);
+      formData.set('ajax', '1');
+      const params = new URLSearchParams(formData);
+
+      const resp = await fetch('/admin/action', {
+        method: 'POST',
+        body: params,
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          'Accept': 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
+        }
+      });
+
+      const data = await resp.json().catch(() => ({}));
+
+      if (!resp.ok || !data.ok) {
+        showAdminToast(data.message || 'Ошибка выполнения действия', 'danger');
+        return;
+      }
+
+      showAdminToast(data.message || 'Действие выполнено', 'success');
+
+      // In-place updates
+      if (action === 'delete_participant') {
+        const row = form.closest('tr');
+        if (row) {
+          row.classList.add('row-fade-out');
+          setTimeout(() => {
+            row.remove();
+            const countEl = document.getElementById('participantVisibleCount');
+            if (countEl) {
+              const cur = parseInt(countEl.textContent, 10);
+              if (!isNaN(cur) && cur > 0) countEl.textContent = String(cur - 1);
+            }
+          }, 250);
+        }
+        window.adminLivePoll.syncNow();
+      } else if (action === 'delete_participants_bulk') {
+        const ids = (form.querySelector('#bulkParticipantIds')?.value || '').split(',').filter(Boolean);
+        ids.forEach(id => {
+          const row = document.querySelector(`.participants-table tbody tr[data-participant-id="${id}"]`);
+          if (row) {
+            row.classList.add('row-fade-out');
+            setTimeout(() => row.remove(), 250);
+          }
+        });
+        setTimeout(() => {
+          const visibleRows = document.querySelectorAll('.participants-table tbody tr[data-participant-id]:not([style*="display: none"])');
+          const countEl = document.getElementById('participantVisibleCount');
+          if (countEl) countEl.textContent = String(visibleRows.length);
+        }, 260);
+        window.adminLivePoll.syncNow();
+      } else if (action === 'set_participant_status') {
+        const newStatus = form.querySelector('select[name="status"]')?.value || 'REGISTERED';
+        const row = form.closest('tr');
+        if (row) {
+          const badge = row.querySelector('.live-badge');
+          if (badge) {
+            if (newStatus === 'REGISTERED') {
+              badge.textContent = 'Ожидает старта';
+              badge.className = 'live-badge waiting';
+            } else {
+              badge.textContent = newStatus;
+              badge.className = 'live-badge warn';
+            }
+          }
+          row.classList.remove('row-updated');
+          void row.offsetWidth;
+          row.classList.add('row-updated');
+        }
+        window.adminLivePoll.syncNow();
+      } else if (action === 'accept_mark') {
+        const row = form.closest('tr');
+        if (row) {
+          const btnTd = form.closest('td');
+          if (btnTd) btnTd.innerHTML = "<span style='color:var(--ok);font-weight:700;'>✓ Принята</span>";
+          const statusTd = row.querySelector('td:nth-child(8)') || row.querySelector('.live-badge');
+          if (statusTd) statusTd.innerHTML = "<span class='live-badge ok'>OK</span>";
+          row.classList.remove('row-updated');
+          void row.offsetWidth;
+          row.classList.add('row-updated');
+        }
+        window.adminLivePoll.syncNow();
+      } else if (action === 'set_participant_color') {
+        const row = form.closest('tr');
+        if (row) {
+          row.classList.remove('row-updated');
+          void row.offsetWidth;
+          row.classList.add('row-updated');
+        }
+      } else {
+        // For creation or structural changes, swap the active tab's content seamlessly via partial reload
+        const tab = data.tab || form.querySelector('input[name="tab"]')?.value || '';
+        const eventId = data.event_id || form.querySelector('input[name="event_id"]')?.value || window.adminLivePoll.eventId;
+        if (tab && eventId) {
+          try {
+            const pageResp = await fetch(`/admin?event_id=${encodeURIComponent(eventId)}&tab=${encodeURIComponent(tab)}`);
+            if (pageResp.ok) {
+              const html = await pageResp.text();
+              const parser = new DOMParser();
+              const doc = parser.parseFromString(html, 'text/html');
+              const newTab = doc.getElementById(tab);
+              const curTab = document.getElementById(tab);
+              if (newTab && curTab) {
+                curTab.innerHTML = newTab.innerHTML;
+                if (tab === 'participants-module') {
+                  const s = document.getElementById('participantSearch');
+                  if (s) s.dispatchEvent(new Event('input'));
+                }
+              }
+            }
+          } catch(e) {}
+        }
+        if (form.classList.contains('grid-form') && !action.includes('update')) {
+          form.reset();
+        }
+        window.adminLivePoll.syncNow();
+      }
+    } catch(err) {
+      showAdminToast('Ошибка соединения с сервером', 'danger');
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.style.opacity = '1';
+        submitBtn.innerHTML = origBtnText;
+      }
+    }
+  });
+
+  window.adminLivePoll.init();
 })();
 </script></body></html>
         """
